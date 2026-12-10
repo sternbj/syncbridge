@@ -79,6 +79,8 @@ struct ConfigDraft {
     var pairs: [Pair] = []
     var conflictRule = "ask"
     var autoDeleteLimit = 50
+    /// Same-side decisions in one folder before a folder rule is suggested (engine default 10).
+    var ruleSuggestionMinDecisions = 10
     var trashRetentionDays = 30
     var syncIntervalMinutes = 60
     var deletionHandling = "versioning"
@@ -99,6 +101,12 @@ struct ConfigDraft {
         let id = UUID()
         var pattern: String
         var rule: String
+        /// Empty: the rule applies in every pair.
+        var pair = ""
+
+        func sameRule(as other: FolderRule) -> Bool {
+            pattern == other.pattern && rule == other.rule && pair == other.pair
+        }
 
         static let choices: [(rule: String, label: String)] = [
             ("protect", "Never delete (restore deleted files)"),
@@ -116,6 +124,7 @@ struct ConfigDraft {
         pairs = (raw["pairs"] as? [[String: Any]] ?? []).map(Pair.init(raw:))
         conflictRule = raw["conflict_rule"] as? String ?? "ask"
         autoDeleteLimit = raw["auto_delete_limit"] as? Int ?? 50
+        ruleSuggestionMinDecisions = raw["rule_suggestion_min_decisions"] as? Int ?? 10
         trashRetentionDays = raw["trash_retention_days"] as? Int ?? 30
         syncIntervalMinutes = raw["sync_interval_minutes"] as? Int ?? 60
         deletionHandling = raw["deletion_handling"] as? String ?? "versioning"
@@ -128,7 +137,8 @@ struct ConfigDraft {
         excludePatterns = Self.lines(raw["exclude_path_patterns"])
         excludeNames = Self.lines(raw["exclude_names"])
         folderRules = (raw["folder_rules"] as? [[String: Any]] ?? []).map {
-            FolderRule(pattern: $0["pattern"] as? String ?? "", rule: $0["rule"] as? String ?? "protect")
+            FolderRule(pattern: $0["pattern"] as? String ?? "", rule: $0["rule"] as? String ?? "protect",
+                       pair: $0["pair"] as? String ?? "")
         }
         authorPriority = Self.lines(raw["author_priority"])
     }
@@ -138,6 +148,7 @@ struct ConfigDraft {
         result["pairs"] = pairs.map(\.payload)
         result["conflict_rule"] = conflictRule
         result["auto_delete_limit"] = autoDeleteLimit
+        result["rule_suggestion_min_decisions"] = ruleSuggestionMinDecisions
         result["trash_retention_days"] = trashRetentionDays
         result["sync_interval_minutes"] = syncIntervalMinutes
         result["deletion_handling"] = deletionHandling
@@ -149,9 +160,27 @@ struct ConfigDraft {
         result["exclude_dirs"] = Self.list(excludeDirs)
         result["exclude_path_patterns"] = Self.list(excludePatterns)
         result["exclude_names"] = Self.list(excludeNames)
-        result["folder_rules"] = folderRules.map { ["pattern": $0.pattern, "rule": $0.rule] }
+        result["folder_rules"] = folderRules.map { rule -> [String: Any] in
+            var entry: [String: Any] = ["pattern": rule.pattern, "rule": rule.rule]
+            if !rule.pair.isEmpty { entry["pair"] = rule.pair }
+            return entry
+        }
         result["author_priority"] = Self.list(authorPriority)
         return result
+    }
+
+    /// Takes over a rule approved in the Conflicts window, so saving Settings keeps it. Only
+    /// that rule is added; everything else in the draft, unsaved removals too, stays as it is.
+    mutating func adopt(_ approved: RuleSuggestion) {
+        if approved.kind == "folder_rule" {
+            let rule = FolderRule(pattern: approved.pattern, rule: approved.rule, pair: approved.pair)
+            if !folderRules.contains(where: { $0.sameRule(as: rule) }) { folderRules.append(rule) }
+        } else if let index = pairs.firstIndex(where: { $0.name == approved.pair }) {
+            let current = ConfigDraft.list(pairs[index].exclude)
+            if !current.contains(approved.pattern) {
+                pairs[index].exclude = (current + [approved.pattern]).joined(separator: "\n")
+            }
+        }
     }
 
     static func lines(_ value: Any?) -> String {

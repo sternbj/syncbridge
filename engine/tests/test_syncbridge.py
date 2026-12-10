@@ -211,6 +211,117 @@ class SyncSafetyTests(unittest.TestCase):
         )
         self.assertEqual(len(second["conflicts"]), 1)
 
+    def copy_then_edit(self, edits):
+        """Patch copy_file so each successful copy is followed by edits (saved during the run)."""
+
+        real_copy = sync.copy_file
+
+        def copy_and_edit(*args, **kwargs):
+            copied = real_copy(*args, **kwargs)
+            for path, content in edits.items():
+                path.write_bytes(content)
+            return copied
+
+        return mock.patch.object(sync, "copy_file", copy_and_edit)
+
+    def test_source_saved_again_during_the_run_is_no_conflict_next_time(self):
+        self.write_both(content=b"v1")
+        previous = self.baseline()
+        (self.local / "file.docx").write_bytes(b"v2")
+
+        with self.copy_then_edit({self.local / "file.docx": b"v3"}):
+            first = sync.sync_pair(self.pair, previous, "test", no_delete=True)
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"v2")
+
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+        self.assertEqual(second["conflicts"], [])
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"v3")
+
+    def test_target_also_changed_after_the_copy_stays_a_conflict(self):
+        self.write_both(content=b"v1")
+        previous = self.baseline()
+        (self.local / "file.docx").write_bytes(b"v2")
+
+        edits = {self.local / "file.docx": b"v3", self.cloud / "file.docx": b"cloud edit"}
+        with self.copy_then_edit(edits):
+            first = sync.sync_pair(self.pair, previous, "test", no_delete=True)
+
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+        self.assertEqual(len(second["conflicts"]), 1)
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"cloud edit")
+        self.assertEqual((self.local / "file.docx").read_bytes(), b"v3")
+
+    def test_target_edited_while_the_check_scan_reads_it_stays_a_conflict(self):
+        self.write_both(content=b"v1")
+        previous = self.baseline()
+        (self.local / "file.docx").write_bytes(b"v2")
+        target, real_md5, edited = self.cloud / "file.docx", sync.md5_file, []
+
+        def edit_then_hash(path):
+            if Path(path) == target and not edited:
+                edited.append(True)
+                target.write_bytes(b"cloud edit")
+            return real_md5(path)
+
+        with mock.patch.object(sync, "md5_file", edit_then_hash):
+            first = sync.sync_pair(self.pair, previous, "test", no_delete=True)
+        (self.local / "file.docx").write_bytes(b"v3")
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+
+        self.assertEqual(len(second["conflicts"]), 1)
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"cloud edit")
+
+    def test_target_set_back_to_its_old_content_right_after_the_copy_stays_a_conflict(self):
+        self.write_both(content=b"v1")
+        previous = self.baseline()
+        (self.local / "file.docx").write_bytes(b"v2")
+
+        edits = {self.cloud / "file.docx": b"v1", self.local / "file.docx": b"v3"}
+        with self.copy_then_edit(edits):
+            first = sync.sync_pair(self.pair, previous, "test", no_delete=True)
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+
+        self.assertEqual(len(second["conflicts"]), 1)
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"v1")
+        self.assertEqual((self.local / "file.docx").read_bytes(), b"v3")
+
+    def test_target_edited_right_after_the_copy_is_copied_back_next_time(self):
+        self.write_both(content=b"v1")
+        previous = self.baseline()
+        (self.local / "file.docx").write_bytes(b"v2")
+
+        with self.copy_then_edit({self.cloud / "file.docx": b"cloud edit"}):
+            first = sync.sync_pair(self.pair, previous, "test", no_delete=True)
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+
+        self.assertEqual(second["conflicts"], [])
+        self.assertEqual((self.local / "file.docx").read_bytes(), b"cloud edit")
+
+    def test_first_sync_leaves_a_file_that_arrives_during_the_conflict_dialog_alone(self):
+        (self.local / "a.txt").write_bytes(b"local a")
+        (self.local / "z.txt").write_bytes(b"local z")
+        (self.cloud / "z.txt").write_bytes(b"cloud z")
+
+        def file_arrives_while_asking(*args, **kwargs):
+            (self.cloud / "a.txt").write_bytes(b"arrived in the cloud")
+            return None
+
+        with mock.patch.object(sync, "show_conflict_dialog", side_effect=file_arrives_while_asking):
+            sync.sync_pair(self.pair, None, "test", no_delete=True, interactive=True)
+
+        self.assertEqual((self.cloud / "a.txt").read_bytes(), b"arrived in the cloud")
+
+    def test_first_sync_source_saved_again_during_the_run_is_no_conflict_next_time(self):
+        (self.local / "file.docx").write_bytes(b"v1")
+
+        with self.copy_then_edit({self.local / "file.docx": b"v2"}):
+            first = sync.sync_pair(self.pair, None, "test", no_delete=True)
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"v1")
+
+        second = sync.sync_pair(self.pair, first["state"], "test", no_delete=True)
+        self.assertEqual(second["conflicts"], [])
+        self.assertEqual((self.cloud / "file.docx").read_bytes(), b"v2")
+
     def test_legacy_mismatched_baseline_never_triggers_overwrite(self):
         actions, conflicts = sync.classify_changes(
             {"file.docx": "LOCAL"},
@@ -413,7 +524,7 @@ class SyncSafetyTests(unittest.TestCase):
         preview = sync.conflict_diff_preview(self.pair, "app.tsx", max_lines=8)
 
         lines = preview.splitlines()
-        self.assertEqual(lines[0], "Local has 40 added and 0 removed line(s) vs. OneDrive.")
+        self.assertEqual(lines[0], "The local folder has 40 added and 0 removed line(s) vs. the other folder.")
         self.assertNotIn("+++", preview)
         self.assertNotIn("---", preview)
         self.assertLessEqual(len(lines), 1 + 8 + 1)
@@ -955,7 +1066,7 @@ class AppInterfaceTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         group = groups[0]
         self.assertEqual(group["pair"], "Test")
-        self.assertEqual(group["remaining_on"], "OneDrive")
+        self.assertEqual(group["remaining_on"], "the other folder")
         self.assertEqual(group["path"], "folder")
         self.assertEqual(group["count"], 2)
         self.assertEqual(
@@ -1163,6 +1274,61 @@ class ConflictAnalysisTests(unittest.TestCase):
         self.assertIn("2", result["reason"])
         self.assertTrue(result["mergeable"])
 
+    def places(self):
+        """Point the cloud, iCloud and external-drive roots into the test folder."""
+        for name, folder in (("CLOUD_STORAGE_DIR", "CloudStorage"), ("ICLOUD_DIR", "iCloud"), ("VOLUMES_DIR", "Volumes")):
+            patcher = mock.patch.object(sync, name, self.root / folder)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_places_are_named_by_where_the_folder_lives(self):
+        # A general app: names come from the chosen folders, never from one user's setup.
+        self.places()
+        for path, name in (
+            (self.root / "CloudStorage/OneDrive-Contoso/Docs", "OneDrive (Contoso)"),
+            (self.root / "CloudStorage/Dropbox", "Dropbox"),
+            (self.root / "iCloud/Notes", "iCloud Drive"),
+            (self.root / "Volumes/Backup/Work", 'external drive "Backup"'),
+            (self.root / "Users/anyone/Documents", "this Mac"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(sync.place_name(path), name)
+
+    def test_two_folders_on_the_same_place_are_named_local_and_other(self):
+        self.places()
+        self.assertEqual(sync.side_names(self.pair), {"local": "the local folder", "onedrive": "the other folder"})
+
+    def test_conflict_texts_name_the_real_places_not_a_laptop_or_onedrive(self):
+        self.places()
+        drive = self.root / "Volumes/Backup"
+        drive.mkdir(parents=True)
+        self.cloud.rename(drive / "cloud")
+        self.cloud = drive / "cloud"
+        self.pair = sync.SyncPair("Test", self.local, self.cloud)
+        sync.CONFIG.pairs = [self.pair]
+        cases = (
+            ("plan.md", b"edited\n", None, 'deleted from external drive "Backup"'),
+            ("plan.docx", office_file(["A"], author="Me"), office_file(["B"], author="Anna"),
+             'version from external drive "Backup" last saved by Anna'),
+            ("notes.md", b"intro\nlocal idea\n", b"intro\ncloud idea\nsecond cloud idea\n",
+             'this Mac has 1 line that external drive "Backup" lacks, '
+             'external drive "Backup" has 2 lines that this Mac lacks'),
+        )
+        for name, local, cloud, expected in cases:
+            with self.subTest(name=name):
+                sync.save_conflicts([])
+                self.make_conflict(name, local=local, cloud=cloud)
+                reason = self.analysis(name)["reason"]
+                self.assertIn(expected, reason)
+                self.assertNotIn("laptop", reason.lower())
+                self.assertNotIn("onedrive", reason.lower())
+                if name != cases[-1][0]:
+                    for base in (self.local, self.cloud):
+                        (base / name).unlink(missing_ok=True)
+        self.assertEqual(
+            sync.conflicts_payload()[0]["names"], {"local": "this Mac", "onedrive": 'external drive "Backup"'}
+        )
+
     def test_same_text_suggests_the_newer_file_with_medium_confidence(self):
         self.make_conflict(
             "plan.docx",
@@ -1287,6 +1453,7 @@ class ConflictAnalysisTests(unittest.TestCase):
         self.assertTrue(payload["local_text"].startswith("L" * 100))
         self.assertLess(len(payload["local_text"]), 200)
         self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["names"], {"local": "the local folder", "onedrive": "the other folder"})
         self.assertTrue(payload["mergeable"])
         self.assertIn("C", payload["onedrive_text"])
 
@@ -2523,3 +2690,384 @@ class NameConflictResolutionTests(unittest.TestCase):
 
         self.assertEqual(result["done"], ["report.md"])
         self.assert_settled("Report.md", b"cloud content")
+
+
+class RuleSuggestionTests(OptionTestBase):
+    """Rules suggested from the user's own conflict decisions, approved by the user."""
+
+    BOTH = "Modified in both locations"
+
+    def setUp(self):
+        super().setUp()
+        self.use_pair()
+        # The logic tests use a small minimum; the default (10) has its own test.
+        sync.CONFIG.rule_suggestion_min_decisions = 5
+        self.notified = mock.patch.object(sync, "notify").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def open_conflicts(self, *files, reason=BOTH):
+        conflicts = []
+        for name in files:
+            for base, side in ((self.local, "local"), (self.cloud, "cloud")):
+                target = base / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(f"{side} {name}".encode())
+            conflicts.append({"pair": "Test", "file": name, "reason": reason})
+        sync.save_conflicts(sync.load_conflicts() + conflicts)
+
+    def decide(self, keep, *files):
+        self.open_conflicts(*files)
+        result = sync.resolve_conflicts_batch(
+            [{"pair": "Test", "file": name, "keep": keep} for name in files]
+        )
+        self.assertEqual(sorted(result["done"]), sorted(files))
+
+    def write_decisions(self, entries):
+        sync.atomic_write_json(sync.decisions_file(), {"decisions": entries})
+
+    def app_files(self, count, folder="Projects/App"):
+        names = ["a.txt", "src/b.txt", "src/c.txt", "tests/d.txt", "e.txt", "src/f.txt"]
+        names += [f"more/{index}.txt" for index in range(count)]
+        return [f"{folder}/{name}" for name in names[:count]]
+
+    def test_by_default_ten_decisions_are_needed(self):
+        sync.CONFIG.rule_suggestion_min_decisions = sync.DEFAULT_RULE_SUGGESTION_MIN_DECISIONS
+        self.assertEqual(sync.DEFAULT_RULE_SUGGESTION_MIN_DECISIONS, 10)
+
+        self.decide("local", *self.app_files(9))
+        self.assertEqual(sync.suggest_rules(), [])
+        self.decide("local", "Projects/App/src/tenth.txt")
+        self.assertEqual([s["decisions"] for s in sync.suggest_rules()], [10])
+
+    def test_the_minimum_is_set_in_the_config_and_validated(self):
+        path = self.root / "config.json"
+        pairs = [{"name": "Test", "local": str(self.local), "onedrive": str(self.cloud)}]
+        path.write_text(json.dumps({"pairs": pairs, "rule_suggestion_min_decisions": 3}), encoding="utf-8")
+        self.assertEqual(sync.load_config(str(path)).rule_suggestion_min_decisions, 3)
+        path.write_text(json.dumps({"pairs": pairs}), encoding="utf-8")
+        self.assertEqual(sync.load_config(str(path)).rule_suggestion_min_decisions, 10)
+
+        for value in (0, -1, True, "10"):
+            with self.subTest(value=value):
+                errors = sync.validate_config_payload({"pairs": pairs, "rule_suggestion_min_decisions": value})
+                self.assertTrue(any("rule_suggestion_min_decisions" in error for error in errors), errors)
+
+    def test_resolving_a_conflict_records_the_decision_in_the_history(self):
+        self.decide("local", "Projects/App/a.txt")
+
+        decisions = sync.load_decisions()
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(
+            {key: decisions[0][key] for key in ("pair", "file", "reason", "keep")},
+            {"pair": "Test", "file": "Projects/App/a.txt", "reason": self.BOTH, "keep": "local"},
+        )
+        self.assertIn("date", decisions[0])
+
+    def test_repeated_keep_local_in_one_folder_suggests_a_keep_local_folder_rule(self):
+        self.decide("local", *self.app_files(5))
+        self.open_conflicts("Projects/App/src/new.txt", "Elsewhere/other.txt")
+
+        suggestions = sync.suggest_rules()
+
+        self.assertEqual(len(suggestions), 1)
+        suggestion = suggestions[0]
+        self.assertEqual(
+            (suggestion["kind"], suggestion["pattern"], suggestion["rule"]),
+            ("folder_rule", "Projects/App/**", "keep_local"),
+        )
+        self.assertEqual(suggestion["decisions"], 5)
+        self.assertEqual(suggestion["open_conflicts"], 1)
+        self.assertTrue(suggestion["id"])
+        self.assertIn("Keep the version from the local folder", suggestion["title"])
+        self.assertNotIn("laptop", suggestion["detail"].lower())
+
+    def test_one_contradicting_decision_blocks_the_suggestion(self):
+        self.decide("local", *self.app_files(5))
+        self.decide("onedrive", "Projects/App/src/g.txt")
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_too_few_decisions_suggest_nothing(self):
+        self.decide("local", *self.app_files(4))
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_suggestion_never_deletes_and_skips_name_conflicts(self):
+        now = datetime.now().isoformat()
+        entries = [
+            {"date": now, "pair": "Test", "file": name, "reason": reason, "keep": "local"}
+            for reason in (
+                "Deleted locally, modified on the other side",
+                "Modified locally, deleted on the other side",
+                "Name differs by case or Unicode normalization",
+            )
+            for name in self.app_files(5)
+        ]
+        self.write_decisions(entries)
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_new_suggestion_notifies_once_and_not_on_the_next_run(self):
+        self.decide("local", *self.app_files(5))
+
+        sync.update_rule_suggestions()
+        sync.update_rule_suggestions()
+
+        self.assertEqual(self.notified.call_count, 1)
+        self.assertEqual(self.notified.call_args.kwargs.get("open"), "rules")
+        self.assertIn("Projects/App", self.notified.call_args.args[1])
+
+    def test_rejected_suggestion_is_never_suggested_again(self):
+        self.decide("local", *self.app_files(5))
+        suggestion = sync.update_rule_suggestions()[0]
+
+        sync.reject_rule_suggestion(suggestion["id"])
+        self.decide("local", "Projects/App/src/f.txt")
+        self.notified.reset_mock()
+
+        self.assertEqual(sync.update_rule_suggestions(), [])
+        self.notified.assert_not_called()
+
+    def test_approving_a_suggestion_adds_the_folder_rule_through_config_validation(self):
+        self.write_config(rule_suggestion_min_decisions=5)
+        self.decide("local", *self.app_files(5))
+        suggestion = sync.update_rule_suggestions()[0]
+
+        result = sync.approve_rule_suggestion(suggestion["id"])
+
+        self.assertEqual(result["errors"], [])
+        saved = json.loads(sync.CONFIG.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["folder_rules"], [{"pattern": "Projects/App/**", "rule": "keep_local", "pair": "Test"}]
+        )
+        self.assertEqual(sync.folder_rule_for("Projects/App/src/x.txt", "Test"), "keep_local")
+        self.assertEqual(sync.update_rule_suggestions(), [])
+
+    def test_conflicts_in_log_and_cache_folders_suggest_an_exclusion(self):
+        self.open_conflicts("Tool/logs/server.ndjson", "Tool/logs/client.ndjson")
+
+        suggestions = sync.suggest_rules()
+
+        self.assertEqual(
+            [(s["kind"], s["pattern"], s["open_conflicts"]) for s in suggestions],
+            [("exclude", "Tool/logs/**", 2)],
+        )
+
+    def test_already_excluded_folders_are_not_suggested_again(self):
+        sync.CONFIG.exclude_dirs = set(sync.CONFIG.exclude_dirs) | {".t3*"}
+        self.open_conflicts(".t3/userdata/logs/a.ndjson", ".t3/userdata/logs/b.ndjson")
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_a_sync_run_announces_new_suggestions(self):
+        self.decide("local", *self.app_files(5))
+        sync.save_state({"Test": sync.refresh_pair_state(self.pair, force_full=True)})
+
+        sync.sync_all(no_delete=True, quiet=True)
+
+        targets = [call.kwargs.get("open") for call in self.notified.call_args_list]
+        self.assertIn("rules", targets)
+
+    def write_config(self, **extra):
+        pairs = [{"name": pair.name, "local": str(pair.local_dir), "onedrive": str(pair.onedrive_dir)}
+                 for pair in sync.CONFIG.pairs]
+        payload = {"pairs": pairs, "state_dir": str(self.state), **extra}
+        sync.atomic_write_json(sync.CONFIG.config_path, payload)
+
+    def add_other_pair(self):
+        other_local, other_cloud = self.root / "other-local", self.root / "other-cloud"
+        other_local.mkdir()
+        other_cloud.mkdir()
+        sync.CONFIG.pairs = [self.pair, sync.SyncPair("Other", other_local, other_cloud)]
+        return other_local, other_cloud
+
+    def test_decisions_in_one_pair_suggest_a_rule_for_that_pair_only(self):
+        self.add_other_pair()
+        self.write_config(rule_suggestion_min_decisions=5)
+        self.decide("local", *self.app_files(5))
+
+        suggestion = sync.update_rule_suggestions()[0]
+        self.assertEqual(suggestion["pair"], "Test")
+        self.assertIn("Test", suggestion["title"])
+        self.assertEqual(sync.approve_rule_suggestion(suggestion["id"])["errors"], [])
+
+        self.assertEqual(sync.folder_rule_for("Projects/App/x.txt", "Test"), "keep_local")
+        self.assertIsNone(sync.folder_rule_for("Projects/App/x.txt", "Other"))
+
+    def test_decisions_spread_over_two_pairs_do_not_add_up(self):
+        self.add_other_pair()
+        now = datetime.now().isoformat()
+        self.write_decisions([
+            {"date": now, "pair": pair, "file": name, "reason": self.BOTH, "keep": "local"}
+            for pair, names in (("Test", self.app_files(3)), ("Other", self.app_files(3)))
+            for name in names
+        ])
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_a_folder_rule_for_another_pair_is_validated(self):
+        pairs = [{"name": "Test", "local": str(self.local), "onedrive": str(self.cloud)}]
+        rules = [{"pattern": "A/**", "rule": "keep_local", "pair": "Missing"}]
+        errors = sync.validate_config_payload({"pairs": pairs, "folder_rules": rules})
+        self.assertTrue(any("Missing" in error for error in errors), errors)
+
+    def test_generated_folders_are_excluded_in_their_own_pair_only(self):
+        self.add_other_pair()
+        self.write_config()
+        self.open_conflicts("Tool/logs/server.ndjson", "Tool/logs/client.ndjson")
+
+        suggestion = sync.suggest_rules()[0]
+        self.assertEqual(sync.approve_rule_suggestion(suggestion["id"])["errors"], [])
+
+        saved = json.loads(sync.CONFIG.config_path.read_text(encoding="utf-8"))
+        filters = {pair["name"]: pair.get("filter", {}) for pair in saved["pairs"]}
+        self.assertEqual(filters["Test"].get("exclude"), ["Tool/logs/**"])
+        self.assertEqual(filters["Other"], {})
+        self.assertNotIn("Tool/logs/**", saved.get("exclude_path_patterns", []))
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_folders_starting_or_ending_with_a_space_are_never_suggested(self):
+        for folder in (" Docs", "Docs ", "Projects/ App"):
+            with self.subTest(folder=folder):
+                self.write_decisions([])
+                self.decide("local", *self.app_files(5, folder=folder))
+                self.assertEqual(
+                    [s for s in sync.suggest_rules() if s["kind"] == "folder_rule"], []
+                )
+
+    def test_open_conflicts_decided_by_an_earlier_rule_are_not_counted(self):
+        sync.CONFIG.folder_rules = (sync.FolderRule("Projects/App/src/**", "protect"),)
+        self.decide("local", *self.app_files(5))
+        self.open_conflicts("Projects/App/new.txt", "Projects/App/src/new.txt")
+
+        suggestion = sync.suggest_rules()[0]
+
+        self.assertEqual(suggestion["open_conflicts"], 1)
+
+    def test_a_removed_approved_rule_is_suggested_again_without_a_notification(self):
+        self.write_config(rule_suggestion_min_decisions=5)
+        self.decide("local", *self.app_files(5))
+        suggestion = sync.update_rule_suggestions()[0]
+        sync.approve_rule_suggestion(suggestion["id"])
+
+        self.write_config(rule_suggestion_min_decisions=5)  # e.g. an older Settings draft saved
+        sync.CONFIG = sync.load_config(str(sync.CONFIG.config_path))
+        self.notified.reset_mock()
+
+        self.assertEqual([s["id"] for s in sync.update_rule_suggestions()], [suggestion["id"]])
+        self.notified.assert_not_called()
+
+    def test_approving_reads_the_current_config(self):
+        self.write_config(rule_suggestion_min_decisions=5)
+        self.decide("local", *self.app_files(5))
+        suggestion = sync.update_rule_suggestions()[0]
+        self.write_config(rule_suggestion_min_decisions=6)  # changed in Settings meanwhile
+
+        result = sync.approve_rule_suggestion(suggestion["id"])
+
+        self.assertTrue(result["errors"])
+        saved = json.loads(sync.CONFIG.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("folder_rules", saved)
+
+    def test_a_failed_history_write_still_saves_the_resolution(self):
+        self.open_conflicts("Projects/App/a.txt")
+        with mock.patch.object(sync, "record_decisions", side_effect=OSError("disk full")):
+            result = sync.resolve_conflicts_batch(
+                [{"pair": "Test", "file": "Projects/App/a.txt", "keep": "local"}]
+            )
+
+        self.assertEqual(result["done"], ["Projects/App/a.txt"])
+        self.assertEqual(sync.load_conflicts(), [])
+        state = sync.load_state()["pairs"]["Test"]
+        self.assertEqual(state["local"]["Projects/App/a.txt"], state["onedrive"]["Projects/App/a.txt"])
+
+    def test_decisions_made_in_the_interactive_dialog_are_recorded(self):
+        self.write_both("Projects/App/a.txt", b"base")
+        previous = self.baseline()
+        (self.local / "Projects/App/a.txt").write_bytes(b"local edit")
+        (self.cloud / "Projects/App/a.txt").write_bytes(b"cloud edit")
+
+        with mock.patch.object(sync, "show_conflict_dialog", return_value="local"):
+            sync.sync_pair(self.pair, previous, "test", no_delete=True, interactive=True)
+
+        decisions = sync.load_decisions()
+        self.assertEqual(
+            [(d["pair"], d["file"], d["keep"]) for d in decisions], [("Test", "Projects/App/a.txt", "local")]
+        )
+
+    def test_a_resolution_waiting_for_the_lock_uses_the_current_deletion_setting(self):
+        self.write_config(deletion_handling="permanent")
+        self.open_conflicts("Projects/App/a.txt")
+        real_lock = sync.acquire_lock
+
+        def settings_saved_while_waiting(*args, **kwargs):
+            self.write_config(deletion_handling="versioning")
+            return real_lock(*args, **kwargs)
+
+        argv = ["syncbridge", "--config", str(sync.CONFIG.config_path), "--resolve", "Projects/App/a.txt", "local"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(sync, "acquire_lock", settings_saved_while_waiting), mock.patch("builtins.print"):
+            sync.main()
+
+        self.assertEqual((self.cloud / "Projects/App/a.txt").read_bytes(), b"local Projects/App/a.txt")
+        kept = [path.read_bytes() for path in sync.trash_root().rglob("a.txt")]
+        self.assertEqual(kept, [b"cloud Projects/App/a.txt"])
+
+    def test_a_confirmed_deletion_in_a_folder_excluded_since_deletes_nothing(self):
+        for excluded_by in ("pair filter", "exclude pattern"):
+            with self.subTest(excluded_by=excluded_by):
+                self.use_pair()
+                sync.CONFIG.exclude_path_patterns = sync.DEFAULT_EXCLUDE_PATH_PATTERNS
+                self.write_both("Tool/logs/pending.txt", b"log")
+                sync.save_state({"Test": self.baseline()})
+                (self.local / "Tool/logs/pending.txt").unlink()
+                pending, _ = sync.plan_pending_deletions()
+                sync.save_pending_deletion_snapshot(pending)
+                if excluded_by == "pair filter":
+                    self.use_pair(filter=sync.PairFilter(exclude=("Tool/logs/**",)))
+                else:
+                    sync.CONFIG.exclude_path_patterns = (*sync.DEFAULT_EXCLUDE_PATH_PATTERNS, "Tool/logs/**")
+
+                with self.assertRaises(RuntimeError):
+                    sync.apply_approved_deletions(pending, confirmed=True)
+
+                self.assertTrue((self.cloud / "Tool/logs/pending.txt").exists())
+
+    def test_a_failed_interactive_copy_is_not_recorded(self):
+        self.write_both("Projects/App/a.txt", b"base")
+        previous = self.baseline()
+        (self.local / "Projects/App/a.txt").write_bytes(b"local edit")
+        (self.cloud / "Projects/App/a.txt").write_bytes(b"cloud edit")
+
+        with mock.patch.object(sync, "show_conflict_dialog", return_value="local"), \
+                mock.patch.object(sync, "copy_file", return_value=False):
+            sync.sync_pair(self.pair, previous, "test", no_delete=True, interactive=True)
+
+        self.assertEqual(sync.load_decisions(), [])
+
+    def test_a_side_deleted_before_the_resolution_does_not_count(self):
+        for keep in ("local", "onedrive"):
+            with self.subTest(keep=keep):
+                self.write_decisions([])
+                self.open_conflicts("Projects/App/a.txt")
+                (self.cloud / "Projects/App/a.txt").unlink()
+
+                sync.resolve_conflicts_batch([{"pair": "Test", "file": "Projects/App/a.txt", "keep": keep}])
+
+                self.assertEqual(sync.load_decisions(), [])
+                sync.save_conflicts([])
+
+    def test_command_line_resolve_waits_for_a_running_sync(self):
+        self.write_config()
+        self.open_conflicts("Projects/App/a.txt")
+        running_sync = sync.acquire_lock()
+        self.addCleanup(sync.release_lock, running_sync)
+        argv = ["syncbridge", "--config", str(sync.CONFIG.config_path), "--resolve", "Projects/App/a.txt", "local"]
+
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sync, "APP_LOCK_WAIT_SECONDS", 0.2), \
+                mock.patch("builtins.print"), self.assertRaises(SystemExit) as stopped:
+            sync.main()
+
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(len(sync.load_conflicts()), 1)
+        self.assertEqual((self.cloud / "Projects/App/a.txt").read_bytes(), b"cloud Projects/App/a.txt")

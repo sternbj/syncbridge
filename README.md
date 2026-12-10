@@ -47,17 +47,20 @@ deletions, and stops to ask whenever something could lose data.
   Word, Excel and PowerPoint files and of text files. If one version contains everything
   in the other plus more, it is suggested with high confidence; if both sides have their
   own changes, it tells you a merge is needed.
-- **Optional AI help**: suggests which version to keep, explains what each side changed and
-  proposes merges for text files. A merge is only applied after you review and approve it; both
-  old versions are kept.
-  - **Your instructions**: tell the AI how to judge content ("ignore formatting-only changes",
-    "never drop a requirement") and try them on the open conflicts without changing anything.
-  - **Learns from corrections**: when you choose differently, SyncBridge asks why and suggests a
-    new instruction for you to approve.
-  - **Automatic decisions only after earning them**: you can turn them on only when the AI agreed
-    with every one of at least 20 of your decisions in the last 30 days, and only after confirming
-    the agreement rates. One different choice or changed instructions switch them off. Deletions,
-    name conflicts and merges always wait for you.
+- **Suggested rules**: SyncBridge remembers how you resolve conflicts. When you kept the same
+  side in at least 10 conflicts of one folder of a pair in the last 90 days (you can change the
+  number in Settings › Conflicts), and never the other side, it suggests a folder rule for that
+  pair only ("Keep the laptop version in Projects/App"). Folders that tools write
+  to (logs, caches, `node_modules`, `DerivedData`) get a suggestion to stop syncing them in that
+  pair (added to the pair's filter) once they cause conflicts. A notification announces each new suggestion once; it shows how many open
+  conflicts it would close. Nothing changes until you click *Add Rule* in the Conflicts window;
+  *Don't Suggest* means it never comes back. Deletions and name conflicts never count as evidence.
+- **No conflicts from files saved during a sync**: when a file is saved again while a sync
+  is still running, the next sync simply copies the newer save instead of reporting a
+  conflict. A file changed on the other side right after the copy still is a conflict.
+- **Optional AI help, only when you ask**: explains what each side changed and which version
+  it would keep, and proposes merges for text files. It never resolves a conflict by itself; a
+  merge is only applied after you review and approve it, and both old versions are kept.
   Use the plan you already pay for, or a key:
   - **ChatGPT plan** (Go, Plus, Pro) via OpenAI's "Sign in with ChatGPT" for open-source apps
   - **Claude plan** (Pro, Max) via your own signed-in Claude Code, run with all tools off;
@@ -65,20 +68,12 @@ deletions, and stops to ask whenever something could lose data.
   - **Local model** (Ollama, LM Studio, llama.cpp) on this Mac or your network
   - Apple's on-device model, or an Anthropic, OpenAI or OpenRouter API key
 
-  Optionally, **Jev** by TypeSafe (through an OpenRouter key) decides next to the provider: it
-  picks a version in about a second with a probability and gives its reasons as answers to fixed
-  questions; below 80% it leaves the file to you. The provider still explains on request
-  ("Why?") and proposes merges.
-
   **Current models without updating the app**: once a week SyncBridge loads the model lists of
   OpenRouter, Anthropic and OpenAI and offers text models from the last 12 months, only the
   newest version of each family (Kimi K3 rather than K2, including open-source models on
   OpenRouter). When a newer version of your model comes out, a notification says so; it is
   switched only when you click Switch. Key and connection errors say what went wrong and what
   to do (wrong or deleted key, credits used up, no access to the model, service down, offline).
-
-  "Ask AI for All" asks about a few files at once, keeps the answers until a file or your
-  instructions change, and sends a notification when a long run is done.
 
   Sign-ins and keys are stored in the Keychain. The subscription approach follows the
   open-source PDF reader [Folio](https://github.com/Forward-Future/folio).
@@ -132,8 +127,9 @@ in the app; the file format is:
 |---|---|
 | `pairs` | List of folder pairs, see below |
 | `conflict_rule` | `ask`, `safe` (decide only where no content can be lost), `newer`, `local` or `onedrive` |
-| `folder_rules` | Fixed rules per folder, checked first: `[{"pattern": "Clients/**", "rule": "protect"}]`. Rules: `protect` (never delete; a deleted file is copied back), `keep_local`, `keep_onedrive`, `keep_newer`, `keep_older` (decide conflicts). The first match counts |
+| `folder_rules` | Fixed rules per folder, checked first: `[{"pattern": "Clients/**", "rule": "protect"}]`, optionally with `"pair": "Name"` to apply it in one pair only. Rules: `protect` (never delete; a deleted file is copied back), `keep_local`, `keep_onedrive`, `keep_newer`, `keep_older` (decide conflicts). The first match counts |
 | `author_priority` | Names, highest rank first. When both versions of a Word, Excel or PowerPoint file were last saved by listed people, the higher-ranked one's version is kept |
+| `rule_suggestion_min_decisions` | Same-side decisions in one folder before a folder rule is suggested (default 10) |
 | `auto_delete_limit` | New deletions applied automatically per run (0 = always review) |
 | `deletion_handling` | `versioning` (default), `trash` (macOS Trash) or `permanent` |
 | `versioning_style` | `timestamp_folder` (default), `timestamp_file` or `replace` |

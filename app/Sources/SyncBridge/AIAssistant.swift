@@ -48,9 +48,6 @@ enum AIProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    /// How many conflicts to ask about at once. A model on this Mac shares one processor.
-    var parallelRequests: Int { self == .local || self == .apple ? 1 : 3 }
-
     var needsKey: Bool { self == .anthropic || self == .openai || self == .openrouter }
     var isCloud: Bool { self != .off && self != .apple }
 
@@ -140,6 +137,15 @@ enum AIError: LocalizedError {
     }
 }
 
+/// What the AI would do with one conflict, shown when the user asks.
+struct AIDecision: Codable, Hashable {
+    /// "local", "onedrive" or "ask" (the AI is not sure).
+    var keep: String
+    var reason: String
+    /// What only each side has, in a few words.
+    var changes: String = ""
+}
+
 /// Sends prompts to the chosen provider.
 struct AIAssistant {
     static let providerKey = "aiProvider"
@@ -147,31 +153,6 @@ struct AIAssistant {
 
     static var provider: AIProvider {
         AIProvider(rawValue: UserDefaults.standard.string(forKey: providerKey) ?? "") ?? .off
-    }
-
-    // MARK: Who decides conflicts: Jev when it is on, otherwise the provider above.
-
-    static var canDecide: Bool { Jev.isOn || provider != .off }
-    /// Who decides conflicts right now, e.g. "jev:~typesafe/jev-latest" or "anthropic:claude-sonnet-5-5".
-    /// A local model includes its server, since two servers can offer models with the same name.
-    static var deciderID: String {
-        if Jev.isOn { return "jev:\(Jev.model)" }
-        let server = provider == .local ? LocalModel.serverIdentity + ":" : ""
-        return "\(provider.rawValue):\(server)\(model(for: provider))"
-    }
-    static var decisionParallelRequests: Int { Jev.isOn ? 5 : provider.parallelRequests }
-    static var decisionMaxChars: Int { Jev.isOn ? Jev.maxCharsPerVersion : provider.maxCharsPerVersion }
-    /// Who receives file text for decisions; nil when it stays on this Mac.
-    static var decisionService: String? {
-        Jev.isOn ? Jev.serviceName : provider.isCloud ? provider.serviceName : nil
-    }
-
-    /// Jev used to be a provider; it is now a separate switch next to one.
-    static func migrate() {
-        let defaults = UserDefaults.standard
-        guard defaults.string(forKey: providerKey) == "jev" else { return }
-        defaults.set(true, forKey: Jev.enabledKey)
-        defaults.set(AIProvider.off.rawValue, forKey: providerKey)
     }
 
     static func model(for provider: AIProvider) -> String {
@@ -290,57 +271,46 @@ struct AIAssistant {
 
     // MARK: Conflict prompts
 
-    private func versions(_ texts: ConflictTexts, limit: Int? = nil) -> String {
-        let limit = limit ?? provider.maxCharsPerVersion
+    private func versions(_ texts: ConflictTexts) -> String {
+        let limit = provider.maxCharsPerVersion
         func cut(_ text: String?) -> String {
             guard let text else { return "(this version was deleted or has no readable text)" }
             return text.count > limit ? String(text.prefix(limit)) + "\n[… shortened]" : text
         }
+        let sides = texts.sides
         var info = "File: \(texts.file)\n"
-        if let local = texts.analysis.localInfo?.author { info += "Laptop version last saved by: \(local)\n" }
-        if let cloud = texts.analysis.onedriveInfo?.author { info += "OneDrive version last saved by: \(cloud)\n" }
+        info += "The local version is from \(sides.local); the other version is from \(sides.onedrive).\n"
+        if let local = texts.analysis.localInfo?.author { info += "Local version last saved by: \(local)\n" }
+        if let other = texts.analysis.onedriveInfo?.author { info += "Other version last saved by: \(other)\n" }
         info += "Automatic check: \(texts.analysis.reason)\n"
         return """
         \(info)
-        === LAPTOP VERSION ===
+        === LOCAL VERSION ===
         \(cut(texts.localText))
-        === END LAPTOP VERSION ===
+        === END LOCAL VERSION ===
 
-        === ONEDRIVE VERSION ===
+        === OTHER VERSION ===
         \(cut(texts.onedriveText))
-        === END ONEDRIVE VERSION ===
+        === END OTHER VERSION ===
         """
     }
 
-    /// The user's own instructions, added to every conflict prompt.
-    private var userInstructions: String {
-        let text = AITrust.currentInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? "" : "\n\nThe user's instructions, which take priority:\n\(text)"
-    }
-
-    /// Which version to keep, why, and what each side changed. Uses Jev when it is on,
-    /// unless useJev is false (to have the provider explain a Jev decision).
-    func decide(
-        _ texts: ConflictTexts, local: FileVersion?, onedrive: FileVersion?, useJev: Bool = Jev.isOn
-    ) async throws -> AIDecision {
+    /// What each side changed, which version the AI would keep and why. Only shown to the user.
+    func explain(_ texts: ConflictTexts, local: FileVersion?, onedrive: FileVersion?) async throws -> AIDecision {
         func when(_ version: FileVersion?) -> String {
             version.map { $0.date.formatted(date: .abbreviated, time: .shortened) } ?? "deleted"
         }
         let system = """
-        You help a user resolve a file sync conflict: the same file was changed on their laptop \
-        and in OneDrive. Compare the two versions and decide which one to keep. Answer with JSON \
-        only, no code fences: {"keep": "local" | "onedrive" | "ask", "reason": "one sentence", \
-        "changes": "what only the laptop version has, then what only the OneDrive version has, \
+        You help a user resolve a file sync conflict: the same file was changed in two synced \
+        folders, the local one and the other one. Compare the two versions and decide which one \
+        to keep. In "reason" and "changes", name each version by where it is from, as given in the \
+        prompt (for example "the version from this Mac"). Answer with JSON \
+        only, no code fences: {"keep": "local" | "other" | "ask", "reason": "one sentence", \
+        "changes": "what only the local version has, then what only the other version has, \
         at most 80 words"}. Use "ask" when both versions have their own important changes or when \
-        you are not sure. Never invent content. Answer in English.\(userInstructions)
+        you are not sure. Never invent content. Answer in English.
         """
-        let header = "Laptop saved: \(when(local)). OneDrive saved: \(when(onedrive)).\n\n"
-        if useJev {
-            let instructions = AITrust.currentInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-            return try await Jev.decide(
-                state: header + versions(texts, limit: Jev.maxCharsPerVersion), instructions: instructions
-            )
-        }
+        let header = "Local version saved: \(when(local)). Other version saved: \(when(onedrive)).\n\n"
         let prompt = header + versions(texts)
         return Self.parseDecision(try await complete(system: system, prompt: prompt, quick: true))
     }
@@ -351,34 +321,13 @@ struct AIAssistant {
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return AIDecision(keep: "ask", reason: "The AI gave no clear answer.", changes: answer)
         }
-        let keep = json["keep"] as? String ?? "ask"
+        // The prompt calls the second version "other"; the app's side for it is "onedrive".
+        let keep = ["other": "onedrive", "local": "local"][json["keep"] as? String ?? ""] ?? "ask"
         return AIDecision(
-            keep: ["local", "onedrive"].contains(keep) ? keep : "ask",
+            keep: keep,
             reason: json["reason"] as? String ?? "",
             changes: json["changes"] as? String ?? ""
         )
-    }
-
-    /// Turns the user's explanation of a wrong suggestion into one new instruction line.
-    func learn(file: String, suggested: AIDecision, userChoice: String, feedback: String) async throws -> String {
-        let system = """
-        You maintain the instructions an assistant follows when it resolves file sync conflicts. \
-        The assistant suggested the wrong version. From the user's explanation, write ONE short, \
-        general instruction (at most 30 words) that would have led to the user's choice. Do not \
-        repeat an existing instruction. Mention a folder only if the user did. Output only the \
-        instruction line.
-        """
-        let prompt = """
-        Existing instructions:
-        \(AITrust.currentInstructions.isEmpty ? "(none)" : AITrust.currentInstructions)
-
-        File: \(file)
-        The assistant suggested: \(suggested.title) — \(suggested.reason)
-        The user chose: \(userChoice)
-        The user's explanation: \(feedback)
-        """
-        return try await complete(system: system, prompt: prompt)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \n-•"))
     }
 
     /// A merged file that keeps the changes of both versions. The user reviews it before it is used.
@@ -387,7 +336,7 @@ struct AIAssistant {
         You merge two versions of the same text file that were edited separately. Keep every change \
         from both versions. If both changed the same passage in contradicting ways, keep both variants \
         one after the other. Keep the original format, language and line endings. Output only the \
-        complete merged file content, with no explanation and no code fences.\(userInstructions)
+        complete merged file content, with no explanation and no code fences.
         """
         let answer = try await complete(system: system, prompt: versions(texts))
         return Self.stripCodeFence(answer)

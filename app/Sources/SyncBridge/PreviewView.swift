@@ -8,7 +8,7 @@ struct PreviewView: View {
     @State private var category = Category.all
 
     enum Category: String, CaseIterable, Identifiable {
-        case all = "All", toOneDrive = "→ OneDrive", toLocal = "→ Local", deletions = "Deletions", conflicts = "Conflicts"
+        case all = "All", toOneDrive = "→ Cloud or Drive", toLocal = "→ Local", deletions = "Deletions", conflicts = "Conflicts"
         var id: String { rawValue }
     }
 
@@ -21,15 +21,15 @@ struct PreviewView: View {
     }
 
     static let actionLabels = [
-        "copy_local_to_onedrive": "Copy → OneDrive",
+        "copy_local_to_onedrive": "Copy → Cloud or Drive",
         "copy_onedrive_to_local": "Copy → Local",
-        "delete_onedrive": "Delete in OneDrive",
+        "delete_onedrive": "Delete in cloud or drive",
         "delete_local": "Delete locally",
-        "rename_onedrive": "Rename in OneDrive",
+        "rename_onedrive": "Rename in cloud or drive",
         "rename_local": "Rename locally",
-        "create_folder_onedrive": "Create folder in OneDrive",
+        "create_folder_onedrive": "Create folder in cloud or drive",
         "create_folder_local": "Create folder locally",
-        "delete_folder_onedrive": "Remove empty folder in OneDrive",
+        "delete_folder_onedrive": "Remove empty folder in cloud or drive",
         "delete_folder_local": "Remove empty folder locally",
         "conflict": "Conflict",
         "skip": "Skip",

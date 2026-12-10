@@ -13,20 +13,10 @@ final class AppModel: ObservableObject {
     @Published var message: String?
     @Published var preview: PreviewPayload?
     @Published var isComparing = false
-    /// AI suggestions per conflict, shared by the Conflicts window and Settings › AI.
-    @Published var aiSuggestions: [Conflict.ID: AIDecision] = [:]
-    /// Progress of "Ask AI for All": how many conflicts are answered out of how many.
-    @Published var aiProgress: (done: Int, total: Int)?
-    /// The conflicts the AI is looking at right now.
-    @Published var aiAsking: Set<Conflict.ID> = []
-    /// Every AI answer, kept across restarts; aiSuggestions shows those still valid.
-    private var savedSuggestions: [Conflict.ID: SavedSuggestion] =
-        (try? JSONDecoder().decode([Conflict.ID: SavedSuggestion].self,
-                                   from: Data(contentsOf: AITrust.supportFile("ai-suggestions.json")))) ?? [:]
-    @Published private(set) var aiStopRequested = false
-    private var aiQueue: [Conflict] = []
-    private var aiFailure: String?
-    var aiWorking: Bool { aiProgress != nil }
+    /// Rules the engine suggests from the user's own decisions; shown in the Conflicts window.
+    @Published var ruleSuggestions: [RuleSuggestion] = []
+    /// The rule approved last in the Conflicts window, so an open Settings window takes it over.
+    @Published var approvedRule: RuleSuggestion?
 
     static let realtimeKey = "realtimeSync"
     static let realtimeDelayKey = "realtimeDelaySeconds"
@@ -36,11 +26,6 @@ final class AppModel: ObservableObject {
     private var statusTimer: Timer?
     private var modelCheckTimer: Timer?
     private var checkingModels = false
-    /// Counts changes of who decides or of the instructions, also A → B → A. An answer asked
-    /// under an older revision is dropped, since it may come from another model.
-    private var deciderRevision = 0
-    private var lastFingerprint = AITrust.currentFingerprint
-    private var defaultsObserver: NSObjectProtocol?
     private var watcher: FolderWatcher?
     private var watchedPairs: [PairInfo] = []
     private var changedPairs: Set<String> = []
@@ -51,7 +36,6 @@ final class AppModel: ObservableObject {
     private let notificationDelegate = NotificationDelegate()
 
     init() {
-        AIAssistant.migrate()
         UNUserNotificationCenter.current().delegate = notificationDelegate
         WindowActivation.shared.start()
         AppDelegate.onReopen = { [weak self] in self?.show("settings") }
@@ -59,11 +43,6 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.show(target) }
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        defaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.noteDeciderChange() }
-        }
         Task {
             await refreshStatus()
             scheduleSyncs()
@@ -86,13 +65,6 @@ final class AppModel: ObservableObject {
         modelCheckTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
             Task { await self?.checkModels() }
         }
-    }
-
-    private func noteDeciderChange() {
-        let current = AITrust.currentFingerprint
-        guard current != lastFingerprint else { return }
-        lastFingerprint = current
-        deciderRevision += 1
     }
 
     /// Tells the user when a newer version of the model they use is out; switching is their choice.
@@ -168,7 +140,7 @@ final class AppModel: ObservableObject {
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    // Give the network and OneDrive a moment after wake.
+                    // Give the network and cloud apps a moment after wake.
                     try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
                     await self?.syncIfDue()
                 }
@@ -235,8 +207,8 @@ final class AppModel: ObservableObject {
             message = error.localizedDescription
         }
         await refreshStatus()
-        if !conflicts.isEmpty || AITrust.shared.autoDecide { await loadConflicts() }
-        await decideAutomatically()
+        if !conflicts.isEmpty { await loadConflicts() }
+        await loadRuleSuggestions()
     }
 
     /// Plans a sync without changing anything (FreeFileSync's Compare).
@@ -311,128 +283,60 @@ final class AppModel: ObservableObject {
     func loadConflicts() async {
         do {
             conflicts = try await engine.decode([Conflict].self, ["--list-conflicts"])
-            let open = Set(conflicts.map(\.id))
-            savedSuggestions = savedSuggestions.filter { open.contains($0.key) }
-            refreshSuggestions()
         } catch {
             message = error.localizedDescription
         }
     }
 
     func loadConflictTexts(_ conflict: Conflict) async throws -> ConflictTexts {
-        // Long enough for whoever reads it; each prompt shortens to its own model's size.
-        let limit = String(max(AIAssistant.decisionMaxChars, AIAssistant.provider.maxCharsPerVersion))
+        let limit = String(AIAssistant.provider.maxCharsPerVersion)
         return try await engine.decode(
             ConflictTexts.self, ["--conflict-texts", conflict.pair, conflict.file, "--max-chars", limit]
         )
     }
 
-    // MARK: AI suggestions
+    // MARK: AI help (only on request)
 
-    /// Conflicts the AI may decide: both versions exist and the names match.
-    /// Deletions, name conflicts and merges always wait for the user.
-    static func aiCanDecide(_ conflict: Conflict) -> Bool {
+    /// Explanation and deletions/name conflicts: there are two versions to compare only here.
+    static func aiCanExplain(_ conflict: Conflict) -> Bool {
         conflict.local != nil && conflict.onedrive != nil && !conflict.isNameConflict
     }
 
-    /// Shows the saved answers that still fit: same file versions, same instructions.
-    func refreshSuggestions() {
-        aiSuggestions = Dictionary(uniqueKeysWithValues: conflicts.compactMap { conflict in
-            savedSuggestions[conflict.id].flatMap { $0.fits(conflict) ? (conflict.id, $0.decision) : nil }
-        })
-    }
-
-    @discardableResult
-    func suggest(_ conflict: Conflict) async throws -> AIDecision {
-        aiAsking.insert(conflict.id)
-        defer { aiAsking.remove(conflict.id) }
-        // The answer belongs to the settings it was asked with; if they change meanwhile, it is dropped.
-        let fingerprint = AITrust.currentFingerprint
-        let revision = deciderRevision
-        let texts = try await loadConflictTexts(conflict)
-        let decision = try await AIAssistant().decide(texts, local: conflict.local, onedrive: conflict.onedrive)
-        noteDeciderChange()
-        guard deciderRevision == revision, AITrust.currentFingerprint == fingerprint else {
-            throw AIError.failed("The AI settings or instructions changed while waiting for the answer. Ask again.")
-        }
-        aiSuggestions[conflict.id] = decision
-        savedSuggestions[conflict.id] = SavedSuggestion(
-            decision: decision, local: conflict.local, onedrive: conflict.onedrive, instructions: fingerprint
-        )
-        AITrust.save(savedSuggestions, to: AITrust.supportFile("ai-suggestions.json"))
-        return decision
-    }
-
-    /// The AI provider's own view of a conflict, with reasons, e.g. to explain what Jev decided.
-    /// Not saved and not counted: Jev's suggestion stays the one that is measured.
+    /// The AI's view of one conflict: what each side changed and which version it would keep.
+    /// Asked for by the user, not saved, and never applied without the user's choice.
     func explain(_ conflict: Conflict) async throws -> AIDecision {
         let texts = try await loadConflictTexts(conflict)
-        return try await AIAssistant().decide(texts, local: conflict.local, onedrive: conflict.onedrive, useJev: false)
+        return try await AIAssistant().explain(texts, local: conflict.local, onedrive: conflict.onedrive)
     }
 
-    /// Asks the AI about every open conflict it may decide, a few at a time, skipping those it
-    /// already answered. Returns an error text if one failed; then no further files are started.
-    /// notify: a notification says when a long run is done.
-    func suggestAll(limit: Int = 30, notify: Bool = true) async -> String? {
-        let queue = conflicts.filter(Self.aiCanDecide).filter { aiSuggestions[$0.id] == nil }.prefix(limit)
-        guard !queue.isEmpty else { return nil }
-        let started = Date()
-        aiStopRequested = false
-        aiProgress = (0, queue.count)
-        defer { aiProgress = nil }
-        aiQueue = Array(queue)
-        aiFailure = nil
-        let workers = (0..<AIAssistant.decisionParallelRequests).map { _ in Task { await aiWorker() } }
-        for worker in workers { await worker.value }
-        let failure = aiFailure
-        if notify, let failure, Date().timeIntervalSince(started) > 20 {
-            post(EngineNotification(title: "AI help stopped", message: failure, open: "conflicts"))
-        } else if notify, Date().timeIntervalSince(started) > 20 {
-            let unsure = queue.filter { aiSuggestions[$0.id]?.keep == "ask" }.count
-            post(EngineNotification(
-                title: "AI suggestions ready",
-                message: "The AI answered \(aiProgress?.done ?? queue.count) conflict(s)" + (unsure > 0 ? "; \(unsure) it left for you." : ".")
-                    + " Check them in the Conflicts window.",
-                open: "conflicts"
-            ))
-        }
-        return failure
-    }
+    // MARK: Rule suggestions
 
-    /// Takes the next waiting conflict until none are left, the user stops or one fails.
-    private func aiWorker() async {
-        while !aiStopRequested, aiFailure == nil, !aiQueue.isEmpty {
-            let conflict = aiQueue.removeFirst()
-            do { try await suggest(conflict) } catch { aiFailure = aiFailure ?? error.localizedDescription }
-            if let progress = aiProgress { aiProgress = (progress.done + 1, progress.total) }
+    func loadRuleSuggestions() async {
+        do {
+            ruleSuggestions = try await engine.ruleSuggestions()
+        } catch {
+            message = error.localizedDescription
         }
     }
 
-    /// Stops "Ask AI for All" after the answers it is waiting for.
-    func stopAI() { aiStopRequested = true }
-
-    /// After a sync, with automatic decisions on: the AI resolves the conflicts it is sure about.
-    private func decideAutomatically() async {
-        let trust = AITrust.shared
-        guard trust.autoDecide, trust.isEligible, AIAssistant.canDecide, !conflicts.isEmpty else { return }
-        let revision = deciderRevision
-        _ = await suggestAll(notify: false)
-        // Settings may have changed while the AI answered: then nothing is applied automatically.
-        noteDeciderChange()
-        guard deciderRevision == revision, trust.autoDecide, trust.isEligible else { return }
-        let batch = conflicts.filter(Self.aiCanDecide).compactMap { conflict -> ConflictDecision? in
-            guard let saved = savedSuggestions[conflict.id], saved.fits(conflict), saved.decision.keep != "ask" else {
-                return nil
-            }
-            return ConflictDecision(pair: conflict.pair, file: conflict.file, keep: saved.decision.keep)
+    /// Approves or rejects a suggestion; an approved rule closes matching conflicts on the next sync,
+    /// which starts right away. Returns an error text, or nil.
+    func answer(_ suggestion: RuleSuggestion, approve: Bool) async -> String? {
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let result = try await engine.answer(suggestion, approve: approve)
+            if let error = result.error ?? result.errors?.first { return error }
+        } catch {
+            return error.localizedDescription
         }
-        guard !batch.isEmpty else { return }
-        let text = await resolve(batch)
-        post(EngineNotification(
-            title: "AI resolved \(batch.count) conflict(s)",
-            message: text + " " + batch.prefix(3).map { ($0.file as NSString).lastPathComponent }.joined(separator: ", "),
-            open: "conflicts"
-        ))
+        await loadRuleSuggestions()
+        if approve {
+            approvedRule = suggestion
+            await syncNow()
+            await loadConflicts()
+        }
+        return nil
     }
 
     func loadDeletions() async {
@@ -498,8 +402,14 @@ final class AppModel: ObservableObject {
     /// opened from outside SwiftUI views (e.g. a notification click).
     var windowOpener: ((String) -> Void)?
 
-    /// Shows an app window ("conflicts", "deletions", "preview", "settings") or the last summary.
+    /// Shows an app window ("conflicts", "deletions", "preview", "settings"), the suggested
+    /// rules ("rules", in the Conflicts window) or the last summary.
     func show(_ target: String) {
+        if target == "rules" {
+            Task { await loadRuleSuggestions() }
+            show("conflicts")
+            return
+        }
         if target == "ai" {
             settingsTab = "ai"
             show("settings")

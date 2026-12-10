@@ -40,12 +40,15 @@ struct SettingsView: View {
                 Button("Revert") { Task { await load() } }
                 Button("Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!loaded)
+                    .disabled(!loaded || model.isWorking) // never while a suggested rule is being added
             }
             .padding(10)
         }
         .frame(minWidth: 760, minHeight: 480)
         .task { await load() }
+        .onChange(of: model.approvedRule) { approved in
+            if let approved, loaded { draft.adopt(approved) }
+        }
         .modifier(StarPromptModifier())
     }
 
@@ -58,7 +61,7 @@ struct SettingsView: View {
         ("exclusions", "Exclusions", "eye.slash"),
         ("ai", "AI", "sparkles"),
         ("general", "Schedule & General", "gearshape"),
-        ("feedback", "Help & Feedback", "bubble.left.and.bubble.right"),
+        ("feedback", "Help & Feedback", "questionmark.bubble"),
     ]
 
     @ViewBuilder private func page(_ tag: String) -> some View {
@@ -83,6 +86,20 @@ struct SettingsView: View {
                 }
             }
             RulesSettingsView(draft: $draft)
+            Section {
+                Stepper(value: $draft.ruleSuggestionMinDecisions, in: 1...1000) {
+                    Text("Suggest a folder rule after \(draft.ruleSuggestionMinDecisions) decisions")
+                }
+            } header: {
+                Text("Suggested rules")
+            } footer: {
+                Text("""
+                When you kept the same side this many times in one folder in the last 90 days, and never \
+                the other side, SyncBridge suggests a rule for that folder and tells you with a \
+                notification. It is only added when you approve it in the Conflicts window.
+                """)
+                .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Everything else") {
                 Picker("When a file changed on both sides", selection: $draft.conflictRule) {
                     Text("Ask me").tag("ask")
@@ -243,6 +260,9 @@ struct SettingsView: View {
     }
 
     private func save() async {
+        // Adding a suggested rule waits while this runs (its button is off while working).
+        model.isWorking = true
+        defer { model.isWorking = false }
         do {
             errors = try await model.engine.saveConfig(draft.payload)
             saved = errors.isEmpty
@@ -253,5 +273,19 @@ struct SettingsView: View {
         } catch {
             errors = [error.localizedDescription]
         }
+    }
+}
+
+/// Opens the Conflicts window; shows how many conflicts are open.
+struct OpenConflictsButton: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let count = model.status?.conflicts ?? 0
+        Button { model.show("conflicts") } label: {
+            Label(count > 0 ? "Open Conflicts (\(count))…" : "Open Conflicts…",
+                  systemImage: count > 0 ? "exclamationmark.triangle" : "arrow.triangle.branch")
+        }
+        .help("Shows every file that changed on both sides, where you decide which version to keep.")
     }
 }

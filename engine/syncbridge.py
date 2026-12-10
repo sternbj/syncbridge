@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""SyncBridge engine: safe two-way sync between local folders and OneDrive.
+"""SyncBridge engine: safe two-way sync between local folders and cloud folders or drives.
 
-Each configured pair mirrors a local folder with a folder inside the OneDrive
+Each configured pair mirrors a local folder with a folder inside a cloud
 (FileProvider) directory. The engine keeps a per-file baseline, propagates
 edits, renames and small batches of deletions, records conflicts, and holds
 anything risky for review. The SyncBridge menu bar app drives it through the
@@ -14,6 +14,7 @@ import argparse
 import difflib
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import lzma
@@ -29,9 +30,9 @@ import zipfile
 import zlib
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 APP_NAME = "SyncBridge"
@@ -146,6 +147,8 @@ DEFAULT_SYNC_INTERVAL_MINUTES = 60
 # safe: resolve only where no content can be lost (see safe_decision), keep the rest open.
 CONFLICT_RULES = ("ask", "safe", "newer", "local", "onedrive")
 DEFAULT_AUTO_DELETE_LIMIT = 50
+# Decisions in one folder, all keeping the same side, before a folder rule is suggested.
+DEFAULT_RULE_SUGGESTION_MIN_DECISIONS = 10
 
 # Sync variants as in FreeFileSync. Every variant is a mapping from the six
 # change categories (relative to the last synchronized state) to a direction.
@@ -215,6 +218,7 @@ class SyncPair:
 class FolderRule:
     pattern: str
     rule: str
+    pair: str = ""  # empty: the rule applies in every pair
 
 
 @dataclass(frozen=True)
@@ -271,6 +275,7 @@ class AppConfig:
     staged_exclusions: tuple[StagedExclusion, ...]
     trash_dir: Path | None = None
     auto_delete_limit: int = DEFAULT_AUTO_DELETE_LIMIT
+    rule_suggestion_min_decisions: int = DEFAULT_RULE_SUGGESTION_MIN_DECISIONS
     trash_retention_days: int = TRASH_RETENTION_DAYS
     sync_interval_minutes: int = DEFAULT_SYNC_INTERVAL_MINUTES
     conflict_rule: str = "ask"
@@ -488,6 +493,9 @@ def load_config(config_path: str | None = None) -> AppConfig:
         staged_exclusions=staged_exclusions,
         trash_dir=expand_path(raw["trash_dir"]) if raw.get("trash_dir") else None,
         auto_delete_limit=int(raw.get("auto_delete_limit", DEFAULT_AUTO_DELETE_LIMIT)),
+        rule_suggestion_min_decisions=int(
+            raw.get("rule_suggestion_min_decisions", DEFAULT_RULE_SUGGESTION_MIN_DECISIONS)
+        ),
         trash_retention_days=int(raw.get("trash_retention_days", TRASH_RETENTION_DAYS)),
         sync_interval_minutes=int(
             raw.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
@@ -499,7 +507,8 @@ def load_config(config_path: str | None = None) -> AppConfig:
         versioning_min_count=int(raw.get("versioning_min_count", 0)),
         run_after_sync=str(raw.get("run_after_sync", "")),
         folder_rules=tuple(
-            FolderRule(entry["pattern"].strip(), entry["rule"]) for entry in raw.get("folder_rules", [])
+            FolderRule(entry["pattern"].strip(), entry["rule"], entry.get("pair", ""))
+            for entry in raw.get("folder_rules", [])
         ),
         author_priority=tuple(name.strip() for name in raw.get("author_priority", [])),
     )
@@ -509,16 +518,27 @@ def rule_config_errors(raw: dict) -> list[str]:
     """Problems with folder_rules and author_priority, as readable messages."""
 
     errors: list[str] = []
+    minimum = raw.get("rule_suggestion_min_decisions", DEFAULT_RULE_SUGGESTION_MIN_DECISIONS)
+    if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
+        errors.append("rule_suggestion_min_decisions must be a whole number of at least 1")
     rules = raw.get("folder_rules", [])
     if not isinstance(rules, list):
-        return ["folder_rules must be a list"]
+        return errors + ["folder_rules must be a list"]
+    pair_names = {
+        entry.get("name", "").strip()
+        for entry in raw.get("pairs", [])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
     for index, entry in enumerate(rules, start=1):
         pattern = entry.get("pattern") if isinstance(entry, dict) else None
         rule = entry.get("rule") if isinstance(entry, dict) else None
+        pair = entry.get("pair", "") if isinstance(entry, dict) else ""
         if not isinstance(pattern, str) or not pattern.strip():
             errors.append(f"folder_rules {index}: a folder pattern is required")
         if rule not in FOLDER_RULES:
             errors.append(f"folder_rules {index}: rule must be one of {', '.join(FOLDER_RULES)}")
+        if not isinstance(pair, str) or (pair and pair not in pair_names):
+            errors.append(f"folder_rules {index}: pair {pair} is not one of your pairs")
     authors = raw.get("author_priority", [])
     if not isinstance(authors, list) or not all(isinstance(name, str) and name.strip() for name in authors):
         errors.append("author_priority must be a list of names, none empty")
@@ -789,7 +809,7 @@ def save_conflicts(conflicts: list[dict]) -> None:
 APP_NOTIFICATION_PREFIX = "SYNCBRIDGE_NOTIFY "
 
 
-NOTIFICATION_TARGETS = ("summary", "conflicts", "deletions")
+NOTIFICATION_TARGETS = ("summary", "conflicts", "deletions", "rules")
 
 
 def notify(title: str, message: str, open: str = "summary") -> None:
@@ -869,10 +889,12 @@ def copy_file(
     verbose: bool = False,
     dry_run: bool = False,
     keep_old=None,
+    on_written=None,
 ) -> bool:
     """Copy via a temporary file, so an interrupted copy never damages the target.
 
-    keep_old is called right before an existing target is replaced.
+    keep_old is called right before an existing target is replaced; on_written gets the
+    checksum of the content written once the target is in place.
     """
 
     src = src_base / rel_path
@@ -884,9 +906,12 @@ def copy_file(
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(src), str(temporary))
+        written = md5_file(temporary) if on_written else None
         if keep_old and dst.exists():
             keep_old()
         os.replace(temporary, dst)
+        if on_written:
+            on_written(written)
         log_msg(f"  Copied: {rel_path}", verbose)
         return True
     except Exception as exc:
@@ -903,7 +928,12 @@ def side_dir(pair: SyncPair, side: str) -> Path:
 
 
 def copy_for_action(
-    pair: SyncPair, action: str, rel_path: str, verbose: bool = False, dry_run: bool = False
+    pair: SyncPair,
+    action: str,
+    rel_path: str,
+    verbose: bool = False,
+    dry_run: bool = False,
+    on_written=None,
 ) -> bool:
     """Run a copy action; the replaced target version is kept per deletion handling."""
 
@@ -916,6 +946,7 @@ def copy_for_action(
         verbose,
         dry_run,
         keep_old=lambda: keep_version(pair, target, rel_path, move=False),
+        on_written=on_written,
     )
 
 
@@ -1286,7 +1317,8 @@ def conflict_versions_text(pair: SyncPair, rel_path: str) -> str:
 
     local, onedrive, newer = conflict_versions(pair, rel_path)
     lines = []
-    for side, label, info in (("local", "Local", local), ("onedrive", "OneDrive", onedrive)):
+    for side, info in (("local", local), ("onedrive", onedrive)):
+        label = side_title(pair, side)
         if info is None:
             details = "deleted"
         else:
@@ -1301,7 +1333,7 @@ def conflict_versions_text(pair: SyncPair, rel_path: str) -> str:
 
 
 def conflict_diff_preview(pair: SyncPair, rel_path: str, max_lines: int = 12) -> str:
-    """Short change summary plus the first changed lines, Local vs. OneDrive."""
+    """Short change summary plus the first changed lines, local vs. the other side."""
 
     try:
         local_lines = (pair.local_dir / rel_path).read_text(
@@ -1321,7 +1353,7 @@ def conflict_diff_preview(pair: SyncPair, rel_path: str, max_lines: int = 12) ->
         return "(files have the same content — metadata differs)"
     added = sum(line.startswith("+") for line in diff)
     removed = sum(line.startswith("-") for line in diff)
-    lines = [f"Local has {added} added and {removed} removed line(s) vs. OneDrive."]
+    lines = [f"{side_title(pair, 'local')} has {added} added and {removed} removed line(s) vs. {side_names(pair)['onedrive']}."]
     lines.extend(line[:100] for line in diff[:max_lines])
     if len(diff) > max_lines:
         lines.append(f"... and {len(diff) - max_lines} more line(s)")
@@ -1330,7 +1362,42 @@ def conflict_diff_preview(pair: SyncPair, rel_path: str, max_lines: int = 12) ->
 
 # --- Conflict analysis (suggestions without AI, texts for AI help) ---
 
-SIDE_LABELS = {"local": "The laptop version", "onedrive": "The OneDrive version"}
+# Where a pair's folders can live. Texts name the real place, never one user's setup.
+CLOUD_STORAGE_DIR = Path.home() / "Library" / "CloudStorage"
+ICLOUD_DIR = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+VOLUMES_DIR = Path("/Volumes")
+
+
+def place_name(path: Path) -> str:
+    """'OneDrive (Contoso)', 'Dropbox', 'iCloud Drive', 'external drive "Backup"' or 'this Mac'."""
+
+    path = Path(path)
+    if path.is_relative_to(CLOUD_STORAGE_DIR) and path != CLOUD_STORAGE_DIR:
+        provider, _, account = path.relative_to(CLOUD_STORAGE_DIR).parts[0].partition("-")
+        return f"{provider} ({account})" if account else provider
+    if path.is_relative_to(ICLOUD_DIR):
+        return "iCloud Drive"
+    if path.is_relative_to(VOLUMES_DIR) and path != VOLUMES_DIR:
+        return f'external drive "{path.relative_to(VOLUMES_DIR).parts[0]}"'
+    return "this Mac"
+
+
+def side_names(pair: SyncPair) -> dict[str, str]:
+    """Names for the two sides of a pair; two folders on the same place are told apart as local and other."""
+
+    names = {"local": place_name(pair.local_dir), "onedrive": place_name(pair.onedrive_dir)}
+    if names["local"] == names["onedrive"]:
+        return {"local": "the local folder", "onedrive": "the other folder"}
+    return names
+
+
+def side_title(pair: SyncPair, side: str) -> str:
+    """side_names() for the start of a line or a button: 'This Mac', 'OneDrive (Contoso)'."""
+
+    name = side_names(pair)[side]
+    return name[:1].upper() + name[1:]
+
+
 # Office file -> (XML parts holding the content, tag of one paragraph or cell)
 OFFICE_TEXT_PARTS = {
     ".docx": (
@@ -1667,6 +1734,11 @@ def analyze_conflict(pair: SyncPair, rel_path: str) -> dict:
     paths = conflict_paths(pair, rel_path)
     local, onedrive, newer = versions_of(paths)
     infos = {side: office_info(path) if path.exists() else None for side, path in paths.items()}
+    names = side_names(pair)
+
+    def version(side: str) -> str:
+        return f"The version from {names[side]}"
+
     result = {
         "suggestion": None,
         "confidence": None,
@@ -1680,7 +1752,7 @@ def analyze_conflict(pair: SyncPair, rel_path: str) -> dict:
 
     def suggest(side: str | None, confidence: str, reason: str) -> dict:
         authors = [
-            f"{'OneDrive' if s == 'onedrive' else 'Laptop'} last saved by {info['author']}"
+            f"{version(s)} last saved by {info['author']}"
             for s, info in infos.items()
             if info and info["author"]
         ]
@@ -1690,15 +1762,15 @@ def analyze_conflict(pair: SyncPair, rel_path: str) -> dict:
         return result
 
     if local is None or onedrive is None:
-        deleted = "laptop" if local is None else "OneDrive"
-        return suggest(None, "", f"The file was deleted on the {deleted} and edited on the other side. Decide whether the edit or the deletion wins.")
+        deleted = names["local" if local is None else "onedrive"]
+        return suggest(None, "", f"The file was deleted from {deleted} and edited on the other side. Decide whether the edit or the deletion wins.")
     future = [side for side, version in (("local", local), ("onedrive", onedrive)) if in_future(version)]
     if future:
-        newer_text = f"{SIDE_LABELS[future[0]]} is dated in the future, so it is unclear which one is newer."
+        newer_text = f"{version(future[0])} is dated in the future, so it is unclear which one is newer."
     else:
-        newer_text = f"{SIDE_LABELS[newer]} is newer." if newer else "Both have the same date."
+        newer_text = f"{version(newer)} is newer." if newer else "Both have the same date."
     if intact := intact_side(paths):
-        return suggest(intact, "high", f"{SIDE_LABELS[other_side(intact)]} is empty or damaged.")
+        return suggest(intact, "high", f"{version(other_side(intact))} is empty or damaged.")
     texts = {side: infos[side]["paragraphs"] if infos[side] else document_paragraphs(path) for side, path in paths.items()}
     if texts["local"] is None or texts["onedrive"] is None:
         return suggest(newer, "low", f"The content can't be compared. {newer_text}")
@@ -1721,19 +1793,19 @@ def analyze_conflict(pair: SyncPair, rel_path: str) -> dict:
             return suggest(
                 side,
                 "high",
-                f"{SIDE_LABELS[side]} contains everything in the other version plus {plural(len(only[side]), unit)} more.",
+                f"{version(side)} contains everything in the other version plus {plural(len(only[side]), unit)} more.",
             )
     if cut := cut_off_side(paths):
         return suggest(
             other_side(cut),
             "medium",
-            f"{SIDE_LABELS[cut]} looks cut off: it stops in the middle of a line that the other version continues.",
+            f"{version(cut)} looks cut off: it stops in the middle of a line that the other version continues.",
         )
     return suggest(
         "merge",
         "high",
-        f"Both sides have their own changes: the laptop has {plural(len(only['local']), unit)} that OneDrive lacks, "
-        f"OneDrive has {plural(len(only['onedrive']), unit)} that the laptop lacks.",
+        f"Both sides have their own changes: {names['local']} has {plural(len(only['local']), unit)} that "
+        f"{names['onedrive']} lacks, {names['onedrive']} has {plural(len(only['onedrive']), unit)} that {names['local']} lacks.",
     )
 
 
@@ -1769,6 +1841,7 @@ def conflict_texts_payload(pair_name: str, rel_path: str, max_chars: int = 20000
         "truncated": local_cut or onedrive_cut,
         "mergeable": is_text_file(rel_path) and local_text is not None and onedrive_text is not None,
         "analysis": analyze_conflict(pair, rel_path),
+        "names": side_names(pair),
     }
 
 
@@ -1813,18 +1886,16 @@ def show_conflict_dialog(
         log_msg(f"  [DRY RUN] Would show conflict dialog for: {pair.name}/{rel_path}", verbose)
         return None
 
+    keep = {f"Keep {side_title(pair, side)}": side for side in ("onedrive", "local")}
+    buttons = list(keep)
     answer = _osascript_with_tempfile(
         message,
         title="Resolve Conflict",
-        buttons=["Keep OneDrive", "Skip", "Keep Local"],
-        default_button="Keep Local",
+        buttons=[buttons[0], "Skip", buttons[1]],
+        default_button=buttons[1],
         timeout=300,
     )
-    if answer == "Keep Local":
-        return "local"
-    if answer == "Keep OneDrive":
-        return "onedrive"
-    return None
+    return keep.get(answer)
 
 
 def show_deletion_dialog(items: list[str]) -> bool:
@@ -1835,7 +1906,7 @@ def show_deletion_dialog(items: list[str]) -> bool:
     lines = [
         f"{total} file(s) will be deleted "
         f"(local files are kept in the sync trash for {require_config().trash_retention_days} days, "
-        "OneDrive files go to the OneDrive recycle bin):"
+        "cloud files usually also go to the provider's recycle bin):"
     ]
     shown = 0
     for item in items:
@@ -1987,9 +2058,9 @@ def classify_changes(
             continue
         if len(wanted) > 1:
             if cur_local is None:
-                conflict("Deleted locally, modified on OneDrive")
+                conflict("Deleted locally, modified on the other side")
             elif cur_onedrive is None:
-                conflict("Modified locally, deleted on OneDrive")
+                conflict("Modified locally, deleted on the other side")
             else:
                 conflict("Modified in both locations")
             continue
@@ -2131,8 +2202,12 @@ def initial_sync(
     current_local: dict[str, str],
     current_onedrive: dict[str, str],
     verbose: bool = False,
-    dry_run: bool = False,
-) -> tuple[list[str], list[str], list[dict], list[str]]:
+) -> tuple[list[tuple[str, str]], list[dict]]:
+    """Plan the first run of a pair: copy one-sided files, report differing ones.
+
+    Returns (copy actions, conflicts).
+    """
+
     # Copying a name that differs only by case or Unicode form would overwrite the other
     # side's file under its own spelling, so these pairs wait (or are already in sync).
     name_conflicts, name_paths = find_name_mismatch_conflicts(current_local, current_onedrive)
@@ -2140,9 +2215,7 @@ def initial_sync(
     for conflict in conflicts:
         log_msg(f"  CONFLICT [{pair.name}]: {conflict['file']} ({conflict['reason']})", verbose)
     all_files = (set(current_local) | set(current_onedrive)) - name_paths
-    to_onedrive_files = []
-    to_local_files = []
-    failed_paths = []
+    actions: list[tuple[str, str]] = []
 
     for rel_path in sorted(all_files):
         in_local = rel_path in current_local
@@ -2161,17 +2234,11 @@ def initial_sync(
                 )
                 log_msg(f"  CONFLICT [{pair.name}]: {rel_path} (files differ)", verbose)
         elif in_local:
-            if copy_file(pair.local_dir, pair.onedrive_dir, rel_path, verbose, dry_run):
-                to_onedrive_files.append(rel_path)
-            else:
-                failed_paths.append(rel_path)
+            actions.append(("copy_local_to_onedrive", rel_path))
         elif in_onedrive:
-            if copy_file(pair.onedrive_dir, pair.local_dir, rel_path, verbose, dry_run):
-                to_local_files.append(rel_path)
-            else:
-                failed_paths.append(rel_path)
+            actions.append(("copy_onedrive_to_local", rel_path))
 
-    return to_onedrive_files, to_local_files, conflicts, failed_paths
+    return actions, conflicts
 
 
 def refresh_pair_state(
@@ -2249,13 +2316,14 @@ def filter_excluded_state(
     filtered = dict(pair_state)
     for name in STATE_PATH_FIELDS:
         values = pair_state.get(name, {})
-        filtered[name] = {
-            path: value
-            for path, value in values.items()
-            if not should_exclude_rel_path(path)
-            and not (pair and pair.filter.excludes_path(path))
-        }
+        filtered[name] = {path: value for path, value in values.items() if not is_left_out(path, pair)}
     return filtered
+
+
+def is_left_out(rel_path: str, pair: SyncPair | None = None) -> bool:
+    """True when a path is excluded by a path pattern or by the pair's filter."""
+
+    return should_exclude_rel_path(rel_path) or bool(pair and pair.filter.excludes_path(rel_path))
 
 
 def preserve_state_for_paths(
@@ -2304,22 +2372,22 @@ def rule_decision(pair: SyncPair, conflict: dict, rule: str) -> str | None:
     return rule if kept is not None else None
 
 
-def folder_rule_for(rel_path: str) -> str | None:
-    """The first folder rule whose pattern matches the path."""
+def folder_rule_for(rel_path: str, pair_name: str) -> str | None:
+    """The first folder rule of this pair (or of all pairs) whose pattern matches the path."""
 
     for folder_rule in require_config().folder_rules:
-        if rel_path_matches_pattern(rel_path, folder_rule.pattern):
+        if folder_rule.pair in ("", pair_name) and rel_path_matches_pattern(rel_path, folder_rule.pattern):
             return folder_rule.rule
     return None
 
 
-def protect_deletions(actions: list[tuple[str, str]]) -> list[tuple[str, str]]:
+def protect_deletions(pair: SyncPair, actions: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """In protected folders a deletion is undone: the file is copied back instead."""
 
     restore = {"delete_local": "copy_local_to_onedrive", "delete_onedrive": "copy_onedrive_to_local"}
     return [
         (restore[action], rel_path)
-        if action in restore and folder_rule_for(rel_path) == "protect"
+        if action in restore and folder_rule_for(rel_path, pair.name) == "protect"
         else (action, rel_path)
         for action, rel_path in actions
     ]
@@ -2354,7 +2422,7 @@ def fixed_rule_decision(pair: SyncPair, conflict: dict) -> tuple[str | None, str
     if conflict.get("related_file"):
         return None, ""
     rel_path = conflict["file"]
-    rule = folder_rule_for(rel_path)
+    rule = folder_rule_for(rel_path, pair.name)
     local, onedrive, newer = conflict_versions(pair, rel_path)
     if rule == "protect" and (local is None) != (onedrive is None):
         return ("local" if local else "onedrive"), "protect"
@@ -2381,8 +2449,13 @@ def resolve_conflicts_for_run(
     interactive: bool,
     verbose: bool = False,
     dry_run: bool = False,
+    decided: list[dict] | None = None,
 ) -> tuple[list[tuple[str, str]], list[dict]]:
-    """Apply the configured conflict rule, then ask about the rest if interactive."""
+    """Apply the configured conflict rule, then ask about the rest if interactive.
+
+    decided, if given, gets the user's answers in the dialog, to be recorded once their
+    copies have worked (see record_copied_decisions).
+    """
 
     rule = require_config().conflict_rule
     actions: list[tuple[str, str]] = []
@@ -2404,7 +2477,7 @@ def resolve_conflicts_for_run(
         )
     if interactive and open_conflicts:
         asked_actions, open_conflicts = _resolve_conflicts_interactive(
-            pair, open_conflicts, verbose, dry_run
+            pair, open_conflicts, verbose, dry_run, decided
         )
         actions.extend(asked_actions)
     return actions, open_conflicts
@@ -2415,19 +2488,66 @@ def run_copy_actions(
     actions: list[tuple[str, str]],
     verbose: bool = False,
     dry_run: bool = False,
+    written: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str], set[str]]:
-    """Run copy actions; return (to OneDrive, to local, failed paths)."""
+    """Run copy actions; return (to OneDrive, to local, failed paths).
+
+    written, if given, gets {path: checksum of the content written}.
+    """
 
     to_onedrive: list[str] = []
     to_local: list[str] = []
     failed: set[str] = set()
     for action, rel_path in actions:
         done = to_onedrive if action == "copy_local_to_onedrive" else to_local
-        if copy_for_action(pair, action, rel_path, verbose, dry_run):
+
+        def record(checksum: str, rel_path: str = rel_path) -> None:
+            if written is not None:
+                written[rel_path] = checksum
+
+        if copy_for_action(pair, action, rel_path, verbose, dry_run, on_written=record):
             done.append(rel_path)
         else:
             failed.add(rel_path)
     return to_onedrive, to_local, failed
+
+
+def settle_copied_paths(next_state: dict, written: dict[str, str], paths: set[str]) -> set[str]:
+    """Record the copied content as the synced one for both sides of a copied path.
+
+    After a copy both sides held what was written, so that is the last synced version, even
+    when one side changed again before the check scan read it (saved again, edited, or set
+    back to older content). The next run then compares each side with the copy: a side that
+    changed since is a change, and both sides changed is a conflict. Both signatures are
+    dropped, so the next scan reads both files again. Returns the settled paths.
+    """
+
+    settled: set[str] = set()
+    for rel_path in paths & set(written):
+        copied = written[rel_path]
+        for side in ("local", "onedrive"):
+            next_state.setdefault(side, {})[rel_path] = copied
+            next_state.setdefault(f"{side}_signatures", {}).pop(rel_path, None)
+        settled.add(rel_path)
+    return settled
+
+
+def keep_unsynced_state(
+    next_state: dict,
+    previous_state: dict | None,
+    written: dict[str, str],
+    blocked: set[str],
+) -> None:
+    """Keep the previous state where a path is not in sync after the run.
+
+    Blocked paths (conflicts, failures, held deletions …) keep it anyway; other paths whose
+    sides still differ keep it unless they were copied in this run (see settle_copied_paths).
+    """
+
+    settled = settle_copied_paths(next_state, written, mismatched_paths_in_state(next_state) - blocked)
+    preserve_state_for_paths(
+        next_state, previous_state, blocked | (mismatched_paths_in_state(next_state) - settled)
+    )
 
 
 def _resolve_conflicts_interactive(
@@ -2435,6 +2555,7 @@ def _resolve_conflicts_interactive(
     conflicts: list[dict],
     verbose: bool = False,
     dry_run: bool = False,
+    decided: list[dict] | None = None,
 ) -> tuple[list[tuple[str, str]], list[dict]]:
     copy_actions: list[tuple[str, str]] = []
     unresolved: list[dict] = []
@@ -2448,12 +2569,14 @@ def _resolve_conflicts_interactive(
             continue
         direction = show_conflict_dialog(pair, conflict, verbose, dry_run)
         rel_path = conflict["file"]
+        if direction in ("local", "onedrive") and decided is not None:
+            decided.append(decision_entry(pair.name, conflict, direction))
         if direction == "local":
             copy_actions.append(("copy_local_to_onedrive", rel_path))
             log_msg(f"  RESOLVED [{pair.name}] kept local: {rel_path}", verbose)
         elif direction == "onedrive":
             copy_actions.append(("copy_onedrive_to_local", rel_path))
-            log_msg(f"  RESOLVED [{pair.name}] kept OneDrive: {rel_path}", verbose)
+            log_msg(f"  RESOLVED [{pair.name}] kept {side_names(pair)['onedrive']}: {rel_path}", verbose)
         else:
             unresolved.append(conflict)
             log_msg(f"  SKIPPED conflict [{pair.name}]: {rel_path}", verbose)
@@ -2539,8 +2662,8 @@ def sync_folders(
     variant decides the same way. Only folders without files are created here:
     folders with files come with their files, or stay away while their
     deletion waits for review. A state without folder lists (written by an
-    older version) takes the OneDrive folders as known: laptop-only folders
-    are created in OneDrive, old empty OneDrive leftovers are left alone. A folder is only removed while it holds no files, and
+    older version) takes the other side's folders as known: local-only folders
+    are created there, old empty leftovers there are left alone. A folder is only removed while it holds no files, and
     never when the other side still has it under a different capitalisation.
     """
 
@@ -2669,11 +2792,11 @@ def sync_pair(
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
         return skipped_pair_result(pair, prev_pair_state, reason)
     if not pair.onedrive_dir.exists():
-        reason = "OneDrive root directory is missing"
+        reason = f"Folder {pair.onedrive_dir} is missing"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
         return skipped_pair_result(pair, prev_pair_state, reason)
     if not directory_readable(pair.onedrive_dir):
-        reason = "OneDrive directory is not readable"
+        reason = f"Folder {pair.onedrive_dir} is not readable"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
         return skipped_pair_result(pair, prev_pair_state, reason)
 
@@ -2700,7 +2823,7 @@ def sync_pair(
         prev_pair_state = drop_state_paths(prev_pair_state, filtered_paths)
     current_local, current_onedrive = scan_state["local"], scan_state["onedrive"]
     log_msg(
-        f"  Found {len(current_local)} local and {len(current_onedrive)} OneDrive files",
+        f"  Files found: {side_title(pair, 'local')} {len(current_local)}, {side_names(pair)['onedrive']} {len(current_onedrive)}",
         verbose,
     )
 
@@ -2713,18 +2836,24 @@ def sync_pair(
 
     if prev_pair_state is None:
         log_msg(f"First run for pair [{pair.name}] — initializing state...", verbose)
-        to_onedrive_files, to_local_files, conflicts, failed_paths = initial_sync(
-            pair, active_local, active_onedrive, verbose, dry_run
+        copy_actions, conflicts = initial_sync(pair, active_local, active_onedrive, verbose)
+        # One-sided files are copied before any dialog, so a file that arrives while the
+        # user is asked is never overwritten by a copy planned earlier.
+        written: dict[str, str] = {}
+        to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
+            pair, copy_actions, verbose, dry_run, written=written
         )
+        decided: list[dict] = []
         resolved_actions, conflicts = resolve_conflicts_for_run(
-            pair, conflicts, interactive, verbose, dry_run
+            pair, conflicts, interactive, verbose, dry_run, decided
         )
         resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
-            pair, resolved_actions, verbose, dry_run
+            pair, resolved_actions, verbose, dry_run, written=written
         )
         to_onedrive_files += resolved_onedrive
         to_local_files += resolved_local
-        failed_paths += sorted(resolved_failed)
+        failed_paths = sorted(copy_failed | resolved_failed)
+        record_copied_decisions(decided, written)
         folder_results = sync_folders(pair, None, scan_state, directions, verbose, dry_run)
 
         next_state: dict = {}
@@ -2735,13 +2864,11 @@ def sync_pair(
                 next_state = refresh_pair_state(
                     pair, scan_state, force_paths=affected
                 )
-                preserve_state_for_paths(
+                keep_unsynced_state(
                     next_state,
                     None,
-                    paths_from_conflicts(conflicts)
-                    | set(failed_paths)
-                    | unreadable_paths
-                    | mismatched_paths_in_state(next_state),
+                    written,
+                    paths_from_conflicts(conflicts) | set(failed_paths) | unreadable_paths,
                 )
             except ScanIncompleteError as exc:
                 post_scan_error = str(exc)
@@ -2798,21 +2925,22 @@ def sync_pair(
     actions, conflicts, override_deletes, skipped_by_override = apply_overrides(
         pair, actions, conflicts, overrides or {}
     )
-    actions = protect_deletions(actions)
+    actions = protect_deletions(pair, actions)
     conflicts = name_conflicts + conflicts
     conflicts = [{"pair": pair.key, **conflict} for conflict in conflicts]
     copy_actions = [item for item in actions if "delete" not in item[0]]
     delete_actions = [item for item in actions if "delete" in item[0]]
 
+    local_name, other_name = side_title(pair, "local"), side_title(pair, "onedrive")
     labels = {
-        "copy_local_to_onedrive": "Local -> OneDrive",
-        "copy_onedrive_to_local": "OneDrive -> Local",
-        "delete_onedrive": "Delete from OneDrive",
-        "delete_local": "Delete from Local",
+        "copy_local_to_onedrive": f"{local_name} -> {other_name}",
+        "copy_onedrive_to_local": f"{other_name} -> {local_name}",
+        "delete_onedrive": f"Delete from {other_name}",
+        "delete_local": f"Delete from {local_name}",
     }
     rename_labels = {
-        "rename_onedrive": "Rename on OneDrive",
-        "rename_local": "Rename on Local",
+        "rename_onedrive": f"Rename on {other_name}",
+        "rename_local": f"Rename on {local_name}",
     }
     for action, source_path, destination_path in rename_actions:
         log_msg(
@@ -2833,8 +2961,9 @@ def sync_pair(
     for conflict in conflicts:
         log_msg(f"  CONFLICT [{pair.name}]: {conflict['file']} ({conflict['reason']})", verbose)
 
+    decided: list[dict] = []
     resolved_actions, conflicts = resolve_conflicts_for_run(
-        pair, conflicts, interactive, verbose, dry_run
+        pair, conflicts, interactive, verbose, dry_run, decided
     )
     copy_actions.extend(resolved_actions)
 
@@ -2852,10 +2981,12 @@ def sync_pair(
         else:
             failed_paths.update({source_path, destination_path})
 
+    written: dict[str, str] = {}
     to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-        pair, copy_actions, verbose, dry_run
+        pair, copy_actions, verbose, dry_run, written=written
     )
     failed_paths |= copy_failed
+    record_copied_decisions(decided, written)
 
     deleted_onedrive_files: list[str] = []
     deleted_local_files: list[str] = []
@@ -2874,7 +3005,7 @@ def sync_pair(
             hold_reason = "awaiting review"
     elif delete_actions and interactive and not dry_run:
         printable_items = [
-            f"[{pair.name}] {'OneDrive' if action == 'delete_onedrive' else 'Local'}: {path}"
+            f"[{pair.name}] {side_title(pair, 'onedrive' if action == 'delete_onedrive' else 'local')}: {path}"
             for action, path in delete_actions
         ]
         if not show_deletion_dialog(printable_items):
@@ -2919,15 +3050,16 @@ def sync_pair(
             next_state = refresh_pair_state(
                 pair, scan_state, force_paths=affected_paths
             )
-            blocked_paths = (
+            keep_unsynced_state(
+                next_state,
+                prev_pair_state,
+                written,
                 paths_from_conflicts(conflicts)
                 | skipped_by_override
                 | set(skipped_delete_files)
                 | failed_paths
-                | unreadable_paths
-                | mismatched_paths_in_state(next_state)
+                | unreadable_paths,
             )
-            preserve_state_for_paths(next_state, prev_pair_state, blocked_paths)
         except ScanIncompleteError as exc:
             post_scan_error = str(exc)
             next_state = prev_pair_state
@@ -2994,8 +3126,9 @@ def write_summary(timestamp: str, results: list[dict], dry_run: bool = False) ->
         pair = result["pair"]
         lines.append("")
         lines.append(f"[{pair.name}]")
-        lines.append(f"Local:    {pair.local_dir}")
-        lines.append(f"OneDrive: {pair.onedrive_dir}")
+        local_name, other_name = side_title(pair, "local"), side_title(pair, "onedrive")
+        lines.append(f"{local_name}: {pair.local_dir}")
+        lines.append(f"{other_name}: {pair.onedrive_dir}")
 
         if result["skipped"]:
             lines.append(f"Skipped: {result['skip_reason']}")
@@ -3011,28 +3144,28 @@ def write_summary(timestamp: str, results: list[dict], dry_run: bool = False) ->
         conflicts = result["conflicts"]
 
         if to_local_files:
-            append_paths("OneDrive -> Local", to_local_files)
+            append_paths(f"{other_name} -> {local_name}", to_local_files)
 
         if to_onedrive_files:
-            append_paths("Local -> OneDrive", to_onedrive_files)
+            append_paths(f"{local_name} -> {other_name}", to_onedrive_files)
 
         if deleted_onedrive_files:
-            append_paths("Deleted from OneDrive", deleted_onedrive_files)
+            append_paths(f"Deleted from {other_name}", deleted_onedrive_files)
 
         if deleted_local_files:
-            append_paths("Deleted from Local", deleted_local_files)
+            append_paths(f"Deleted from {local_name}", deleted_local_files)
 
         if renamed_onedrive_files:
-            append_renames("Renamed on OneDrive", renamed_onedrive_files)
+            append_renames(f"Renamed on {other_name}", renamed_onedrive_files)
 
         if renamed_local_files:
-            append_renames("Renamed on Local", renamed_local_files)
+            append_renames(f"Renamed on {local_name}", renamed_local_files)
 
         for field, label in (
-            ("created_onedrive_dirs", "Folders created on OneDrive"),
-            ("created_local_dirs", "Folders created on Local"),
-            ("deleted_onedrive_dirs", "Empty folders removed from OneDrive"),
-            ("deleted_local_dirs", "Empty folders removed from Local"),
+            ("created_onedrive_dirs", f"Folders created on {other_name}"),
+            ("created_local_dirs", f"Folders created on {local_name}"),
+            ("deleted_onedrive_dirs", f"Empty folders removed from {other_name}"),
+            ("deleted_local_dirs", f"Empty folders removed from {local_name}"),
         ):
             if result.get(field):
                 append_paths(label, result[field], "folders")
@@ -3193,6 +3326,10 @@ def sync_all(
         write_summary(timestamp, results, dry_run=False)
         save_state(next_pair_states)
         save_pending_deletions_from_results(results, next_pair_states)
+        try:
+            update_rule_suggestions()
+        except Exception as exc:  # A suggestion problem must never fail a sync.
+            log_msg(f"  Rule suggestions skipped: {exc}", verbose)
 
     def conflict_identity(conflict: dict) -> tuple:
         return (
@@ -3463,8 +3600,14 @@ def group_pending_deletions(
     return groups
 
 
+def remaining_on(group: DeletionGroup) -> str:
+    """Where the remaining copy of a pending deletion still is, e.g. 'this Mac'."""
+
+    return side_names(get_pair_by_name(group.pair))["onedrive" if group.action == "delete_onedrive" else "local"]
+
+
 def deletion_group_display_label(group: DeletionGroup) -> str:
-    destination = "OneDrive" if group.action == "delete_onedrive" else "Local"
+    destination = remaining_on(group)
     recommendation = "RECOMMENDED — " if group.recommended else ""
     count_label = "file" if len(group.items) == 1 else "files"
     return (
@@ -3546,7 +3689,7 @@ def confirm_selected_deletions(
         "",
         "These exact remaining copies will be deleted. Their counterparts are already absent.",
         f"Local files are kept in the sync trash for {require_config().trash_retention_days} days; "
-        "OneDrive files go to the OneDrive recycle bin.",
+        "cloud files usually also go to the provider's recycle bin.",
         "No unselected file will be deleted.",
         "",
     ]
@@ -3745,6 +3888,10 @@ def apply_approved_deletions(
     pair_states = (load_state() or {"pairs": {}}).get("pairs", {})
     validated: list[tuple[PendingDeletion, Path]] = []
     for item in approved:
+        if is_left_out(item.file, get_pair_by_name(item.pair)):
+            raise RuntimeError(
+                f"[{item.pair}] {item.file} is excluded from syncing now. Nothing was deleted."
+            )
         target, counterpart = pending_deletion_paths(item)
         if counterpart.exists() or not target.exists():
             raise RuntimeError(
@@ -3982,10 +4129,11 @@ def show_status() -> bool:
         )
         recorded_differences += differences
         print(f"[{pair.name}]")
-        print(f"  Local:    {pair.local_dir}")
-        print(f"  OneDrive: {pair.onedrive_dir}")
-        print(f"  Local files tracked: {len(local)}")
-        print(f"  OneDrive files tracked: {len(onedrive)}")
+        local_name, other_name = side_title(pair, "local"), side_title(pair, "onedrive")
+        print(f"  {local_name}: {pair.local_dir}")
+        print(f"  {other_name}: {pair.onedrive_dir}")
+        print(f"  Files tracked on {local_name}: {len(local)}")
+        print(f"  Files tracked on {other_name}: {len(onedrive)}")
         print(f"  Recorded differences: {differences}")
         print("")
 
@@ -4095,6 +4243,7 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
     failed: list[dict] = []
     resolved_ids: set[tuple[str, str]] = set()
     affected_by_pair: dict[str, set[str]] = {}
+    decided: list[dict] = []
     for decision in decisions:
         identity = (decision["pair"], decision["file"])
         conflict = open_ids.get(identity)
@@ -4102,6 +4251,9 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
             if conflict is None:
                 raise ValueError("Conflict is no longer open")
             pair = get_pair_by_name(decision["pair"])
+            both_versions = not conflict.get("related_file") and all(
+                path.exists() for path in conflict_paths(pair, decision["file"]).values()
+            )
             if decision["keep"] == "merged":
                 if conflict.get("related_file"):
                     raise ValueError("Name conflicts can't be merged; keep one version")
@@ -4119,6 +4271,8 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
         done.append(decision["file"])
         resolved_ids.add(identity)
         affected_by_pair.setdefault(decision["pair"], set()).update(affected)
+        if both_versions:  # a side deleted meanwhile makes it a deletion, not a choice
+            decided.append(decision_entry(decision["pair"], conflict, decision["keep"]))
         log_msg(f"  RESOLVED [{decision['pair']}] kept {decision['keep']}: {decision['file']}")
 
     save_conflicts(
@@ -4126,7 +4280,328 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
     )
     pair_states = (load_state() or {"pairs": {}}).get("pairs", {})
     refresh_and_save_pairs(pair_states, affected_by_pair)
+    record_decisions_safely(decided)
     return {"done": done, "failed": failed}
+
+
+DECISION_HISTORY_DAYS = 90
+DECISION_HISTORY_LIMIT = 5000
+RULE_SUGGESTION_MIN_GENERATED = 2
+# Folders whose files are written by tools; a conflict there is noise, not a decision.
+GENERATED_DIR_NAMES = {
+    "logs", "cache", ".cache", "__pycache__", "node_modules", "DerivedData", ".next", "coverage",
+}
+NAME_CONFLICT_REASON = "Name differs by case or Unicode normalization"
+
+
+def decisions_file() -> Path:
+    return require_config().state_dir / "decisions.json"
+
+
+def rule_suggestions_file() -> Path:
+    return require_config().state_dir / "rule-suggestions.json"
+
+
+def read_json_field(path: Path, field: str, default):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle).get(field, default)
+    except (OSError, ValueError, AttributeError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def load_decisions() -> list[dict]:
+    """The user's conflict decisions of the last DECISION_HISTORY_DAYS, oldest first."""
+
+    cutoff = datetime.now() - timedelta(days=DECISION_HISTORY_DAYS)
+    kept = []
+    for entry in read_json_field(decisions_file(), "decisions", []):
+        try:
+            if datetime.fromisoformat(entry["date"]) >= cutoff:
+                kept.append(entry)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return kept
+
+
+def decision_entry(pair_name: str, conflict: dict, keep: str) -> dict:
+    return {
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "pair": pair_name,
+        "file": conflict["file"],
+        "reason": conflict.get("reason", ""),
+        "keep": keep,
+    }
+
+
+def record_decisions(entries: list[dict]) -> None:
+    """Add the user's decisions to the history the rule suggestions learn from."""
+
+    if not entries:
+        return
+    history = (load_decisions() + entries)[-DECISION_HISTORY_LIMIT:]
+    atomic_write_json(decisions_file(), {"decisions": history})
+
+
+def record_copied_decisions(decided: list[dict], written: dict[str, str]) -> None:
+    """Record the dialog answers whose copy was written (a dry run writes nothing)."""
+
+    record_decisions_safely([entry for entry in decided if entry["file"] in written])
+
+
+def record_decisions_safely(entries: list[dict]) -> None:
+    """Record decisions after they are applied; a failure only costs the suggestion."""
+
+    try:
+        record_decisions(entries)
+    except Exception as exc:
+        log_msg(f"  ERROR saving the decision history: {exc}")
+
+
+def load_suggestion_statuses() -> dict[str, dict]:
+    return read_json_field(rule_suggestions_file(), "suggestions", {})
+
+
+def save_suggestion_statuses(statuses: dict[str, dict]) -> None:
+    atomic_write_json(rule_suggestions_file(), {"suggestions": statuses})
+
+
+def keeps_a_version(decision: dict) -> bool:
+    """A decision that kept one of two existing versions: evidence for a keep rule.
+
+    Accepting or undoing a deletion and picking a name are different questions, and a
+    keep rule never deletes, so those decisions don't count.
+    """
+
+    reason = decision.get("reason", "")
+    return (
+        decision.get("keep") in ("local", "onedrive")
+        and "deleted" not in reason.casefold()
+        and reason != NAME_CONFLICT_REASON
+    )
+
+
+def unanimous_folders(decisions: list[dict]) -> list[tuple[str, str, int]]:
+    """Folders where every decision kept the same side; returns (folder, side, count).
+
+    The widest such folder is found, then narrowed: into the one subfolder that holds all
+    its decisions, or split into subfolders when each of them has enough decisions.
+    """
+
+    minimum = require_config().rule_suggestion_min_decisions
+    counts: dict[str, dict[str, int]] = {}
+    for decision in decisions:
+        parts = PurePosixPath(decision["file"]).parts[:-1]
+        for depth in range(1, len(parts) + 1):
+            side_counts = counts.setdefault("/".join(parts[:depth]), {"local": 0, "onedrive": 0})
+            side_counts[decision["keep"]] += 1
+
+    def total(folder: str) -> int:
+        return sum(counts[folder].values())
+
+    def parent(folder: str) -> str | None:
+        return folder.rsplit("/", 1)[0] if "/" in folder else None
+
+    def unanimous(folder: str | None) -> bool:
+        return (
+            folder is not None
+            and min(counts[folder].values()) == 0
+            and total(folder) >= minimum
+        )
+
+    def narrowed(folder: str) -> list[str]:
+        children = [other for other in counts if parent(other) == folder]
+        for child in children:
+            if total(child) == total(folder):
+                return narrowed(child)
+        direct = total(folder) - sum(total(child) for child in children)
+        if children and direct == 0 and all(
+            total(child) >= minimum for child in children
+        ):
+            return [found for child in children for found in narrowed(child)]
+        return [folder]
+
+    widest = [folder for folder in counts if unanimous(folder) and not unanimous(parent(folder))]
+    results = []
+    for folder in sorted(widest):
+        for found in narrowed(folder):
+            side = "local" if counts[found]["local"] else "onedrive"
+            results.append((found, side, total(found)))
+    return results
+
+
+def generated_folder(rel_path: str) -> str | None:
+    """The first folder in rel_path that tools write (logs, caches), or None."""
+
+    parts = PurePosixPath(rel_path).parts[:-1]
+    for depth, name in enumerate(parts, start=1):
+        if name in GENERATED_DIR_NAMES:
+            return "/".join(parts[:depth])
+    return None
+
+
+def is_excluded_folder(pair: SyncPair, folder: str) -> bool:
+    """True when a folder is already left out by a folder name, a path pattern or the pair's filter."""
+
+    return any(should_exclude_directory(name) for name in PurePosixPath(folder).parts) \
+        or should_exclude_rel_path(folder + "/") \
+        or pair.filter.excludes_path(folder + "/", is_dir=True)
+
+
+def has_padded_name(folder: str) -> bool:
+    """True when a folder name starts or ends with a space.
+
+    Saved patterns are trimmed (in the config and in Settings), so a rule for " Docs" would
+    end up applying to "Docs"; such folders are never suggested.
+    """
+
+    return any(name != name.strip() for name in PurePosixPath(folder).parts)
+
+
+def would_keep(pair: SyncPair, conflict: dict, side: str) -> bool:
+    """True when a keep rule for side, added after the existing rules, would close this conflict."""
+
+    if conflict.get("related_file") or folder_rule_for(conflict["file"], pair.name) is not None:
+        return False
+    return conflict_paths(pair, conflict["file"])[side].exists()
+
+
+def rule_suggestion(kind: str, pair: str, pattern: str, rule: str, title: str, detail: str, **counts) -> dict:
+    identity = hashlib.sha1(f"{kind}|{pair}|{pattern}|{rule}".encode()).hexdigest()[:12]
+    return {"id": identity, "kind": kind, "pair": pair, "pattern": pattern, "rule": rule,
+            "title": title, "detail": detail, **counts}
+
+
+def suggest_rules() -> list[dict]:
+    """Rules that would have made the user's own decisions, plus exclusions for tool folders.
+
+    Read-only. Each suggestion is for one pair and learns only from that pair. A folder rule
+    is only suggested where at least rule_suggestion_min_decisions (a setting, 10 by default)
+    decisions all kept the same side; one different choice is enough to suggest nothing.
+    Rejected suggestions are not suggested again; approved ones are hidden by their rule
+    and come back only if the rule was removed.
+    """
+
+    statuses = load_suggestion_statuses()
+    decisions = load_decisions()
+    open_conflicts = load_conflicts()
+    suggestions = []
+    for pair in require_config().pairs:
+        pair_decisions = [d for d in decisions if d.get("pair") == pair.name]
+        pair_conflicts = [c for c in open_conflicts if c.get("pair") == pair.name]
+        for folder, side, count in unanimous_folders([d for d in pair_decisions if keeps_a_version(d)]):
+            if has_padded_name(folder) or folder_rule_for(folder + "/", pair.name) is not None:
+                continue
+            pattern = glob.escape(folder) + "/**"
+            closes = sum(
+                1 for c in pair_conflicts
+                if rel_path_matches_pattern(c["file"], pattern) and would_keep(pair, c, side)
+            )
+            label = side_names(pair)[side]
+            suggestions.append(rule_suggestion(
+                "folder_rule", pair.name, pattern, f"keep_{side}",
+                f'Keep the version from {label} in "{folder}" ({pair.name})',
+                f"You kept the version from {label} in all {count} conflicts there in the last "
+                f"{DECISION_HISTORY_DAYS} days. This would close {plural(closes, 'open conflict')} now. "
+                f"Only for the pair {pair.name}.",
+                decisions=count, open_conflicts=closes,
+            ))
+        generated: dict[str, dict[str, int]] = {}
+        for source, items in (("decisions", pair_decisions), ("open_conflicts", pair_conflicts)):
+            for item in items:
+                folder = generated_folder(item.get("file", ""))
+                if folder and not has_padded_name(folder) and not is_excluded_folder(pair, folder):
+                    entry = generated.setdefault(folder, {"decisions": 0, "open_conflicts": 0})
+                    entry[source] += 1
+        for folder, found in sorted(generated.items()):
+            if sum(found.values()) < RULE_SUGGESTION_MIN_GENERATED:
+                continue
+            suggestions.append(rule_suggestion(
+                "exclude", pair.name, glob.escape(folder) + "/**", "",
+                f'Stop syncing "{folder}" ({pair.name})',
+                f"Tools write the files there (logs or caches), and {plural(sum(found.values()), 'conflict')} "
+                f"came from it. Excluded files are left alone on both sides, never deleted. "
+                f"Only for the pair {pair.name}.",
+                **found,
+            ))
+    return [s for s in suggestions if statuses.get(s["id"], {}).get("status") != "rejected"]
+
+
+def update_rule_suggestions(announce: bool = True) -> list[dict]:
+    """Find the current suggestions and send one notification for those not seen before."""
+
+    suggestions = suggest_rules()
+    statuses = load_suggestion_statuses()
+    new = [s for s in suggestions if s["id"] not in statuses]
+    if new:
+        now = datetime.now().isoformat(timespec="seconds")
+        for suggestion in new:
+            statuses[suggestion["id"]] = {"status": "notified", "date": now}
+        save_suggestion_statuses(statuses)
+        if announce:
+            more = f" (and {plural(len(new) - 1, 'more')})" if len(new) > 1 else ""
+            notify(
+                "New rule suggestion" if len(new) == 1 else f"{len(new)} new rule suggestions",
+                f"{new[0]['title']}{more}. Review it in Conflicts.",
+                open="rules",
+            )
+    return suggestions
+
+
+def set_suggestion_status(suggestion_id: str, status: str) -> None:
+    statuses = load_suggestion_statuses()
+    statuses[suggestion_id] = {"status": status, "date": datetime.now().isoformat(timespec="seconds")}
+    save_suggestion_statuses(statuses)
+
+
+def reject_rule_suggestion(suggestion_id: str) -> dict:
+    set_suggestion_status(suggestion_id, "rejected")
+    return {"done": [suggestion_id]}
+
+
+def reload_config() -> AppConfig:
+    """Read the config file again, e.g. after waiting for the lock while Settings saved it."""
+
+    global CONFIG
+    CONFIG = load_config(str(require_config().config_path))
+    return CONFIG
+
+
+def approve_rule_suggestion(suggestion_id: str) -> dict:
+    """Add a suggested rule to the config (validated like the settings) and mark it approved.
+
+    Runs under the sync lock and reads the config file first, so the suggestion is checked
+    against the settings as they are now. A folder rule gets the suggestion's pair; an
+    exclusion goes into that pair's filter.
+    """
+
+    config = reload_config()
+    suggestion = next((s for s in suggest_rules() if s["id"] == suggestion_id), None)
+    if suggestion is None:
+        return {"errors": ["This suggestion no longer fits your decisions; it was not added."]}
+    payload = read_config_payload(config.config_path)
+    if suggestion["kind"] == "folder_rule":
+        entry = {"pattern": suggestion["pattern"], "rule": suggestion["rule"], "pair": suggestion["pair"]}
+        payload["folder_rules"] = list(payload.get("folder_rules", [])) + [entry]
+    else:
+        pair_entry = next(
+            (entry for entry in payload.get("pairs", [])
+             if isinstance(entry, dict) and str(entry.get("name", "")).strip() == suggestion["pair"]),
+            None,
+        )
+        if pair_entry is None:
+            return {"errors": [f"The pair {suggestion['pair']} is no longer in your settings."]}
+        pair_filter = dict(pair_entry.get("filter") or {})
+        pair_filter["exclude"] = list(pair_filter.get("exclude", [])) + [suggestion["pattern"]]
+        pair_entry["filter"] = pair_filter
+    errors = save_config_payload(payload, config.config_path)
+    if errors:
+        return {"errors": errors}
+    reload_config()
+    set_suggestion_status(suggestion_id, "approved")
+    log_msg(f"  RULE added from suggestion: {suggestion['title']} ({suggestion['pattern']})")
+    return {"errors": []}
 
 
 def resolve_conflict(target: str, direction: str) -> None:
@@ -4183,10 +4658,10 @@ def reconcile_missing_conflicts() -> tuple[list[dict], list[dict]]:
         rel_path = conflict["file"]
         if local_hash is not None:
             source_base, destination_base = pair.local_dir, pair.onedrive_dir
-            direction = "local to OneDrive"
+            direction = f"{side_names(pair)['local']} to {side_names(pair)['onedrive']}"
         else:
             source_base, destination_base = pair.onedrive_dir, pair.local_dir
-            direction = "OneDrive to local"
+            direction = f"{side_names(pair)['onedrive']} to {side_names(pair)['local']}"
 
         source = source_base / rel_path
         destination = destination_base / rel_path
@@ -4314,6 +4789,7 @@ def conflicts_payload() -> list[dict]:
                 "is_text": is_text,
                 "diff_preview": conflict_diff_preview(pair, rel_path) if is_text else "",
                 "analysis": analyze_conflict(pair, rel_path),
+                "names": side_names(pair),
             }
         )
     return items
@@ -4325,7 +4801,7 @@ def deletions_payload() -> list[dict]:
             "id": f"{group.pair}|{group.action}|{group.path}",
             "pair": group.pair,
             "action": group.action,
-            "remaining_on": "OneDrive" if group.action == "delete_onedrive" else "Local",
+            "remaining_on": remaining_on(group),
             "path": group.path,
             "label": group.label,
             "recommended": group.recommended,
@@ -4456,6 +4932,29 @@ def run_locked(action, wait_seconds: float = APP_LOCK_WAIT_SECONDS) -> int:
     return 2 if result.get("failed") else 0
 
 
+def run_cli_locked(action):
+    """Run a command-line action that changes files under the sync lock; exit 1 when busy."""
+
+    lock_fd = acquire_lock(APP_LOCK_WAIT_SECONDS)
+    if lock_fd is None:
+        print("Another sync is still running. Try again when it has finished.")
+        sys.exit(1)
+    try:
+        return with_current_config(action)()
+    finally:
+        release_lock(lock_fd)
+
+
+def with_current_config(action):
+    """The action, reading the config file first: settings may have changed while it waited."""
+
+    def run():
+        reload_config()
+        return action()
+
+    return run
+
+
 def run_app_command(args: argparse.Namespace) -> int | None:
     """Handle the JSON commands used by the app; None when none was requested."""
 
@@ -4483,23 +4982,30 @@ def run_app_command(args: argparse.Namespace) -> int | None:
         print_json(deletions_payload())
         return 0
     if args.preview:
-        return run_locked(lambda: preview_payload(args.pairs))
+        return run_locked(with_current_config(lambda: preview_payload(args.pairs)))
     if args.resolve_batch:
         decisions = json.loads(Path(args.resolve_batch).read_text(encoding="utf-8"))
-        return run_locked(lambda: resolve_conflicts_batch(decisions))
+        return run_locked(with_current_config(lambda: resolve_conflicts_batch(decisions)))
+    if args.rule_suggestions:
+        print_json(suggest_rules())
+        return 0
+    if args.approve_rule:
+        return run_locked(lambda: approve_rule_suggestion(args.approve_rule))
+    if args.reject_rule:
+        return run_locked(with_current_config(lambda: reject_rule_suggestion(args.reject_rule)))
     selection_file = args.apply_deletions or args.restore_deletions
     if selection_file:
         items = json.loads(Path(selection_file).read_text(encoding="utf-8"))
         action = "delete" if args.apply_deletions else "restore"
         return run_locked(
-            lambda: apply_deletion_selection(items, action, confirmed=args.confirmed)
+            with_current_config(lambda: apply_deletion_selection(items, action, confirmed=args.confirmed))
         )
     return None
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="SyncBridge: safe two-way sync between local folders and OneDrive"
+        description="SyncBridge: safe two-way sync between local folders and cloud folders or drives"
     )
     parser.add_argument("--config", help="Path to config JSON file")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
@@ -4567,6 +5073,9 @@ def main() -> None:
     )
     app.add_argument("--max-chars", type=int, default=20000, help="Text limit for --conflict-texts")
     app.add_argument("--resolve-batch", metavar="FILE", help="Apply conflict decisions in FILE")
+    app.add_argument("--rule-suggestions", action="store_true", help="List suggested rules")
+    app.add_argument("--approve-rule", metavar="ID", help="Add a suggested rule to the config")
+    app.add_argument("--reject-rule", metavar="ID", help="Never suggest this rule again")
     app.add_argument("--get-config", action="store_true", help="Print the config file")
     app.add_argument("--set-config", metavar="FILE", help="Validate and save config from FILE")
     app.add_argument("--preview", action="store_true", help="Plan a sync without changes")
@@ -4591,15 +5100,15 @@ def main() -> None:
         return
 
     if args.resolve:
-        resolve_conflict(args.resolve[0], args.resolve[1])
+        run_cli_locked(lambda: resolve_conflict(args.resolve[0], args.resolve[1]))
         return
 
     if args.resolve_all:
-        resolve_all(args.resolve_all)
+        run_cli_locked(lambda: resolve_all(args.resolve_all))
         return
 
     if args.reconcile_missing:
-        _, remaining = reconcile_missing_conflicts()
+        remaining = run_cli_locked(lambda: reconcile_missing_conflicts()[1])
         if remaining:
             sys.exit(2)
         return

@@ -31,6 +31,23 @@ struct FileVersion: Codable, Hashable {
     var date: Date { Date(timeIntervalSince1970: TimeInterval(modified)) }
 }
 
+/// What the engine calls the two sides of a pair, from where the folders live:
+/// "this Mac", "OneDrive (Contoso)", "external drive \"Backup\"" …
+struct SideNames: Decodable, Hashable {
+    let local: String
+    let onedrive: String
+
+    static let generic = SideNames(local: "the local folder", onedrive: "the other folder")
+
+    func name(_ side: String) -> String { side == "local" ? local : onedrive }
+
+    /// For the start of a line: "This Mac".
+    func title(_ side: String) -> String {
+        let name = name(side)
+        return name.prefix(1).uppercased() + name.dropFirst()
+    }
+}
+
 struct Conflict: Decodable, Identifiable, Hashable {
     let pair: String
     let file: String
@@ -42,8 +59,10 @@ struct Conflict: Decodable, Identifiable, Hashable {
     let isText: Bool
     let diffPreview: String
     let analysis: ConflictAnalysis?
+    let names: SideNames?
 
     var id: String { "\(pair)|\(file)" }
+    var sides: SideNames { names ?? .generic }
     var isNameConflict: Bool { relatedFile != nil }
 
     /// "local" or "onedrive" when the file was deleted on that side.
@@ -56,12 +75,11 @@ struct Conflict: Decodable, Identifiable, Hashable {
     /// Button text for keeping one side. Keeping the deleted side deletes the file on the other.
     func keepTitle(_ keep: String) -> String {
         switch (keep, deletedSide) {
-        case ("onedrive", "onedrive"): return "Delete Locally"
-        case ("local", "onedrive"): return "Restore to OneDrive"
-        case ("local", "local"): return "Delete on OneDrive"
-        case ("onedrive", "local"): return "Restore Locally"
-        case ("local", _): return "Keep Local"
-        case ("onedrive", _): return "Keep OneDrive"
+        case ("onedrive", "onedrive"): return "Delete from \(sides.local)"
+        case ("local", "onedrive"): return "Restore to \(sides.onedrive)"
+        case ("local", "local"): return "Delete from \(sides.onedrive)"
+        case ("onedrive", "local"): return "Restore to \(sides.local)"
+        case ("local", _), ("onedrive", _): return "Keep \(sides.name(keep))"
         case ("merged", _): return "Use Merge"
         default: return keep
         }
@@ -72,8 +90,7 @@ struct Conflict: Decodable, Identifiable, Hashable {
         if keep == deletedSide { return "Delete" }
         if deletedSide != nil { return "Restore" }
         switch keep {
-        case "local": return "Local"
-        case "onedrive": return "OneDrive"
+        case "local", "onedrive": return sides.title(keep)
         case "merged": return "Merged"
         default: return keep
         }
@@ -108,6 +125,9 @@ struct ConflictTexts: Decodable {
     let truncated: Bool
     let mergeable: Bool
     let analysis: ConflictAnalysis
+    let names: SideNames?
+
+    var sides: SideNames { names ?? .generic }
 }
 
 struct DeletionItem: Codable, Hashable {
@@ -165,8 +185,25 @@ struct PreviewOverride: Encodable, Hashable {
 struct EngineNotification: Decodable {
     let title: String
     let message: String
-    /// Window a click opens: "summary", "conflicts", "deletions" or "ai" (Settings › AI).
+    /// Window a click opens: "summary", "conflicts", "deletions", "rules" (suggested rules,
+    /// shown in the Conflicts window) or "ai" (Settings › AI).
     let open: String?
+}
+
+/// A rule the engine suggests from the user's own conflict decisions (`--rule-suggestions`).
+/// Nothing changes until the user approves it.
+struct RuleSuggestion: Decodable, Identifiable, Hashable {
+    let id: String
+    /// "folder_rule" (`rule` is e.g. "keep_local") or "exclude" (stop syncing the folder).
+    let kind: String
+    /// The pair the suggestion learned from; the rule only applies there.
+    let pair: String
+    let pattern: String
+    let rule: String
+    let title: String
+    let detail: String
+    let decisions: Int
+    let openConflicts: Int
 }
 
 struct ConflictDecision: Encodable {
@@ -328,6 +365,17 @@ struct Engine {
             .split(whereSeparator: \.isNewline)
             .filter { $0.hasPrefix(prefix) }
             .compactMap { try? JSONDecoder().decode(EngineNotification.self, from: Data($0.dropFirst(prefix.count).utf8)) }
+    }
+
+    // MARK: Rule suggestions
+
+    func ruleSuggestions() async throws -> [RuleSuggestion] {
+        try await decode([RuleSuggestion].self, ["--rule-suggestions"])
+    }
+
+    /// Approves (adds the rule to the config) or rejects (never suggested again) a suggestion.
+    func answer(_ suggestion: RuleSuggestion, approve: Bool) async throws -> BatchResult {
+        try await decode(BatchResult.self, [approve ? "--approve-rule" : "--reject-rule", suggestion.id])
     }
 
     // MARK: Config (kept as a dictionary so unknown fields survive)
