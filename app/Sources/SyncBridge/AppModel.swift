@@ -206,7 +206,11 @@ final class AppModel: ObservableObject {
                     try await engine.run(arguments + ["--overrides", path])
                 }
             if code == 1, String(decoding: output, as: UTF8.self).contains("already running") {
-                message = "Another sync was running, so this sync didn't start. It runs at the next scheduled time."
+                post(EngineNotification(
+                    title: "Sync didn't start",
+                    message: "Another sync was running. It runs at the next scheduled time.",
+                    open: nil
+                ))
             }
             Engine.notifications(in: output).forEach(post)
             StarPrompt.syncSucceeded()

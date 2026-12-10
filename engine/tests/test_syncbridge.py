@@ -2431,6 +2431,12 @@ class SafeRuleTests(OptionTestBase):
         cloud = "Title\n\nCafé text\n".encode()
         self.assertEqual(self.resolve("notes.md", local, cloud), "onedrive")
 
+    def test_line_endings_and_bom_count_in_scripts_and_code(self):
+        # A CRLF shell script no longer runs; a BOM before "#!" breaks it too.
+        self.assertIsNone(self.resolve("run.sh", b"#!/bin/sh\necho hi\n", b"#!/bin/sh\r\necho hi\r\n"))
+        self.assertIsNone(self.resolve("tool.py", b"print(1)\n", b"print(1)\r\n"))
+        self.assertIsNone(self.resolve("run.md", b"#!/bin/sh\necho\n", b"\xef\xbb\xbf#!/bin/sh\necho\n"))
+
     def test_the_way_accents_are_stored_counts(self):
         # In code the two forms are different strings; treating them as the same overwrote one.
         for name in ("script.py", "notes.md"):
@@ -3114,7 +3120,7 @@ class RuleSuggestionTests(OptionTestBase):
         pending, _ = sync.plan_pending_deletions()  # a later plan for the new folders
         sync.save_pending_deletion_snapshot(
             [sync.PendingDeletion("Test", "delete_onedrive", "Tool/logs/pending.txt",
-                                  sync.md5_file(moved / "Tool/logs/pending.txt"), None, sync.planned_roots(sync.CONFIG.pairs[0]))]
+                                  sync.md5_file(moved / "Tool/logs/pending.txt"), None, tuple(sync.root_identity(sync.CONFIG.pairs[0])))]
         )
 
         with self.assertRaises(RuntimeError):
@@ -3218,6 +3224,98 @@ class RuleSuggestionTests(OptionTestBase):
             texts = sync.conflict_texts_payload("Test", "plan.docx")
 
         self.assertNotEqual(texts["local_checksum"], sync.md5_file(path))
+
+    def test_a_learned_rule_stays_with_the_folder_a_link_pointed_to(self):
+        link = self.root / "cloud-link"
+        link.symlink_to(self.cloud, target_is_directory=True)
+        linked = sync.SyncPair("Test", self.local, link)
+        sync.CONFIG.folder_rules = (sync.FolderRule("Docs/**", "keep_local", "Test", tuple(sync.pair_roots(linked))),)
+        self.assertEqual(sync.folder_rule_for("Docs/a.txt", linked), "keep_local")
+        other = self.root / "other-cloud"
+        other.mkdir()
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)  # same path, other folder
+
+        self.assertIsNone(sync.folder_rule_for("Docs/a.txt", linked))
+
+    def test_a_file_edited_while_another_conflict_is_asked_is_not_overwritten(self):
+        for name in ("Projects/App/a.txt", "Projects/App/b.txt"):
+            self.write_both(name, b"base")
+        previous = self.baseline()
+        for name in ("Projects/App/a.txt", "Projects/App/b.txt"):
+            (self.local / name).write_bytes(b"local edit")
+            (self.cloud / name).write_bytes(b"cloud edit")
+
+        def answer(pair, conflict, *args, **kwargs):
+            if conflict["file"] == "Projects/App/b.txt":  # a was decided; its target is edited now
+                (self.cloud / "Projects/App/a.txt").write_bytes(b"edited during the dialog")
+            return "local"
+
+        with mock.patch.object(sync, "show_conflict_dialog", side_effect=answer):
+            sync.sync_pair(self.pair, previous, "test", no_delete=True, interactive=True)
+
+        self.assertEqual((self.cloud / "Projects/App/a.txt").read_bytes(), b"edited during the dialog")
+        self.assertEqual((self.cloud / "Projects/App/b.txt").read_bytes(), b"local edit")
+
+    def test_a_target_deleted_during_its_copy_does_not_count(self):
+        self.write_both("Projects/App/a.txt", b"base")
+        previous = self.baseline()
+        (self.local / "Projects/App/a.txt").write_bytes(b"local edit")
+        (self.cloud / "Projects/App/a.txt").write_bytes(b"cloud edit")
+        real_copy = sync.copy_with_checksum
+
+        def copy(src, dst):
+            (self.cloud / "Projects/App/a.txt").unlink()
+            return real_copy(src, dst)
+
+        with mock.patch.object(sync, "show_conflict_dialog", return_value="local"), \
+                mock.patch.object(sync, "copy_with_checksum", side_effect=copy):
+            sync.sync_pair(self.pair, previous, "test", no_delete=True, interactive=True)
+
+        self.assertEqual(sync.load_decisions(), [])
+
+    def test_preview_skips_count_after_a_pair_points_at_other_folders(self):
+        sync.save_state({"Test": sync.refresh_pair_state(self.pair, force_full=True)})
+        moved = self.root / "moved-cloud"
+        moved.mkdir()
+        sync.CONFIG.pairs = [sync.SyncPair("Test", self.local, moved)]
+        (self.local / "skip-me.txt").write_bytes(b"x")
+
+        sync.sync_all(no_delete=False, quiet=True,
+                      overrides=[{"pair": "Test", "file": "skip-me.txt", "action": "skip"}])
+
+        self.assertFalse((moved / "skip-me.txt").exists())
+        sync.sync_all(no_delete=False, quiet=True)
+        self.assertTrue((self.local / "skip-me.txt").exists())  # skipped, never taken for deleted
+
+    def test_a_missing_replacement_folder_keeps_the_old_baseline(self):
+        self.write_both("kept.txt", b"kept")
+        sync.save_state({"Test": sync.refresh_pair_state(self.pair, force_full=True)})
+        before = sync.load_state()["pairs"]["Test"]
+        sync.CONFIG.pairs = [sync.SyncPair("Test", self.local, self.root / "unavailable")]
+
+        sync.sync_all(no_delete=False, quiet=True)
+
+        self.assertEqual(sync.load_state()["pairs"]["Test"]["local"], before["local"])
+
+    def test_a_folder_linked_to_itself_skips_only_its_pair(self):
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        sync.CONFIG.pairs = [sync.SyncPair("Test", self.local, loop)]
+
+        results, _ = sync.sync_all(no_delete=False, quiet=True)
+
+        self.assertTrue(results[0]["skipped"])
+
+    def test_a_folder_replaced_at_the_same_path_deletes_nothing(self):
+        self.write_both("kept.txt", b"kept")
+        sync.save_state({"Test": sync.refresh_pair_state(self.pair, force_full=True)})
+        self.cloud.rename(self.root / "old-cloud")
+        self.cloud.mkdir()  # an empty folder where the synced one was
+
+        sync.sync_all(no_delete=False, delete_limit=1000, quiet=True)
+
+        self.assertTrue((self.local / "kept.txt").exists())
 
     def test_a_deletion_planned_for_other_folders_deletes_nothing(self):
         pending = self.plan_a_deletion_in_tool_logs()

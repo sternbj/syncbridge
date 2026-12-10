@@ -47,6 +47,7 @@ APP_ICON = Path(os.environ.get("SYNCBRIDGE_APP_ICON", "/nonexistent"))
 DEFAULT_EXCLUDE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 DEFAULT_EXCLUDE_PREFIXES = ("~$", ".~lock.")
 TEMP_COPY_SUFFIX = ".syncbridge-tmp"
+ANY_TARGET = object()  # copy_file: replace the target whatever it is now
 DEFAULT_EXCLUDE_SUFFIXES = (".tmp", ".swp", ".swo", ".crdownload", ".part", TEMP_COPY_SUFFIX)
 DEFAULT_EXCLUDE_PATH_PATTERNS = (
     "**/.env",
@@ -702,6 +703,15 @@ def file_signature(filepath: Path) -> str:
     return stat_signature(filepath.stat())
 
 
+def current_signature(path: Path) -> str | None:
+    """The file's signature now, or None when there is no file."""
+
+    try:
+        return file_signature(path) if path.is_file() else None
+    except OSError:
+        return None
+
+
 def scan_directory(
     base_dir: Path,
 ) -> tuple[dict[str, str], dict[str, float], dict[str, str]]:
@@ -964,11 +974,14 @@ def copy_file(
     dry_run: bool = False,
     keep_old=None,
     on_written=None,
+    expected_target=ANY_TARGET,
 ) -> bool:
     """Copy via a temporary file, so an interrupted copy never damages the target.
 
     keep_old is called right before an existing target is replaced; on_written gets the
-    checksum of the content written once the target is in place.
+    checksum of the content written and whether a target was replaced, once it is in place.
+    expected_target (a file signature, None for no file, ANY_TARGET for no check) is what the
+    target must still be right before it is replaced.
     """
 
     src = src_base / rel_path
@@ -980,11 +993,14 @@ def copy_file(
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         written = copy_with_checksum(src, temporary)
-        if keep_old and dst.exists():
+        if expected_target is not ANY_TARGET and current_signature(dst) != expected_target:
+            raise RuntimeError("the target changed since it was read; it is left for the next sync")
+        replaced = dst.exists()
+        if keep_old and replaced:
             keep_old()
         os.replace(temporary, dst)
         if on_written:
-            on_written(written)
+            on_written(written, replaced)
         log_msg(f"  Copied: {rel_path}", verbose)
         return True
     except Exception as exc:
@@ -1007,6 +1023,7 @@ def copy_for_action(
     verbose: bool = False,
     dry_run: bool = False,
     on_written=None,
+    expected_target=ANY_TARGET,
 ) -> bool:
     """Run a copy action; the replaced target version is kept per deletion handling."""
 
@@ -1020,6 +1037,7 @@ def copy_for_action(
         dry_run,
         keep_old=lambda: keep_version(pair, target, rel_path, move=False),
         on_written=on_written,
+        expected_target=expected_target,
     )
 
 
@@ -1510,8 +1528,9 @@ PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 # change what the existing lines mean (a repeated key, an early return), in CSV a line
 # can belong to a quoted cell.
 ADDITIVE_TEXT_SUFFIXES = {".txt", ".md", ".log"}
-# Line endings inside a quoted CSV cell are part of its value, so CSV is never "the same".
-NO_TEXT_COMPARISON_SUFFIXES = {".csv"}
+# Text whose meaning doesn't change with its line endings or a BOM. Not CSV (a line end in a
+# quoted cell is part of its value) and not code or scripts (a CRLF script no longer runs).
+LINE_ENDING_NEUTRAL_SUFFIXES = {".txt", ".md", ".markdown", ".rst", ".log", ".html", ".htm", ".xml", ".yml", ".yaml"}
 # Reading a zip file that is damaged inside, or whose names are no valid text.
 ZIP_ERRORS = (zipfile.BadZipFile, ValueError, EOFError, zlib.error, lzma.LZMAError)
 
@@ -1755,8 +1774,18 @@ def same_content(paths: dict[str, Path]) -> bool:
     if suffix == ".json":
         # Not compared as text: storing accents alike could merge two keys into a repeated one.
         return same_known(json_data, paths)
-    return is_text_file(paths["local"].name) and suffix not in NO_TEXT_COMPARISON_SUFFIXES \
+    return suffix in LINE_ENDING_NEUTRAL_SUFFIXES and not any(map(is_script, paths.values())) \
         and same_known(lambda path: text_lines(path, strict=True), paths)
+
+
+def is_script(path: Path) -> bool:
+    """True when the file starts with "#!" (also after a BOM): its line endings and BOM matter."""
+
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(5).lstrip(b"\xef\xbb\xbf").startswith(b"#!")
+    except OSError:
+        return False
 
 
 def only_adds(older: list[str], newer: list[str]) -> bool:
@@ -1792,7 +1821,7 @@ def safe_decision(pair: SyncPair, conflict: dict) -> tuple[str | None, str]:
         return None, ""
     if same_content(paths):
         return newer, "same content, newer version"
-    if paths["local"].suffix.lower() in ADDITIVE_TEXT_SUFFIXES:
+    if paths["local"].suffix.lower() in ADDITIVE_TEXT_SUFFIXES and not any(map(is_script, paths.values())):
         lines = {side: text_lines(path, strict=True) for side, path in paths.items()}
         old_lines, new_lines = lines[other_side(newer)], lines[newer]
         if old_lines is not None and new_lines is not None and only_adds(old_lines, new_lines):
@@ -2354,7 +2383,7 @@ def scan_pair(
 ) -> tuple[dict, set[str], set[str]]:
     """Scan both sides; return (state, unreadable paths, filtered-out paths)."""
 
-    state: dict = {"timestamp": datetime.now().isoformat(), "roots": list(planned_roots(pair))}
+    state: dict = {"timestamp": datetime.now().isoformat(), "roots": root_identity(pair)}
     unreadable: set[str] = set()
     filtered: set[str] = set()
     for side, base in (("local", pair.local_dir), ("onedrive", pair.onedrive_dir)):
@@ -2598,11 +2627,14 @@ def run_copy_actions(
     dry_run: bool = False,
     written: dict[str, str] | None = None,
     replaced: set[str] | None = None,
+    expected_targets: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[str], list[str], set[str]]:
     """Run copy actions; return (to OneDrive, to local, failed paths).
 
     written, if given, gets {path: checksum of the content written}; replaced gets the paths
-    whose target existed right before its copy (a choice between two versions, not a restore).
+    whose copy replaced an existing target (a choice between two versions, not a restore).
+    With expected_targets ({side: {path: signature}} as scanned), a target that changed since
+    the scan is left alone: the copy fails and the next sync looks at it again.
     """
 
     to_onedrive: list[str] = []
@@ -2611,18 +2643,23 @@ def run_copy_actions(
     for action, rel_path in actions:
         done = to_onedrive if action == "copy_local_to_onedrive" else to_local
 
-        def record(checksum: str, rel_path: str = rel_path) -> None:
+        def record(checksum: str, was_replaced: bool, rel_path: str = rel_path) -> None:
             if written is not None:
                 written[rel_path] = checksum
+            if replaced is not None and was_replaced:
+                replaced.add(rel_path)
 
         target = "onedrive" if action == "copy_local_to_onedrive" else "local"
-        if replaced is not None and (side_dir(pair, target) / rel_path).exists():
-            replaced.add(rel_path)
-        if copy_for_action(pair, action, rel_path, verbose, dry_run, on_written=record):
+        expected = expected_targets[target].get(rel_path) if expected_targets is not None else ANY_TARGET
+        if copy_for_action(pair, action, rel_path, verbose, dry_run, on_written=record, expected_target=expected):
             done.append(rel_path)
         else:
             failed.add(rel_path)
     return to_onedrive, to_local, failed
+
+
+def scanned_signatures(scan_state: dict) -> dict[str, dict[str, str]]:
+    return {side: scan_state.get(f"{side}_signatures", {}) for side in ("local", "onedrive")}
 
 
 def settle_copied_paths(next_state: dict, written: dict[str, str], paths: set[str]) -> set[str]:
@@ -2891,16 +2928,8 @@ def sync_pair(
     """
 
     log_msg(f"Pair [{pair.name}] start", verbose)
-    if prev_pair_state and prev_pair_state.get("roots", list(planned_roots(pair))) != list(planned_roots(pair)):
-        # The pair points at other folders: the old baseline says nothing about them, and
-        # files missing there must not look deleted. Start like a first sync.
-        log_msg(f"  Folders of [{pair.name}] changed; starting like a first sync", verbose)
-        prev_pair_state = None
     prev_pair_state = filter_excluded_state(prev_pair_state, pair)
     directions = effective_directions(pair)
-    if prev_pair_state is None and pair.variant != "two-way":
-        # One-way variants decide by direction, even on the first run.
-        prev_pair_state = {"local": {}, "onedrive": {}, "local_dirs": [], "onedrive_dirs": []}
 
     if not pair.local_dir.exists():
         reason = "Local root directory is missing"
@@ -2918,6 +2947,16 @@ def sync_pair(
         reason = f"Folder {pair.onedrive_dir} is not readable"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
         return skipped_pair_result(pair, prev_pair_state, reason)
+
+    if prev_pair_state and prev_pair_state.get("roots", root_identity(pair)) != root_identity(pair):
+        # The pair points at other folders (or a folder was replaced): the old baseline says
+        # nothing about them, and files missing there must not look deleted. Start like a
+        # first sync. (Checked only now: a skipped run keeps the old baseline.)
+        log_msg(f"  Folders of [{pair.name}] changed; starting like a first sync", verbose)
+        prev_pair_state = None
+    if prev_pair_state is None and pair.variant != "two-way":
+        # One-way variants decide by direction, even on the first run.
+        prev_pair_state = {"local": {}, "onedrive": {}, "local_dirs": [], "onedrive_dirs": []}
 
     has_signatures = bool(
         prev_pair_state
@@ -2956,11 +2995,16 @@ def sync_pair(
     if prev_pair_state is None:
         log_msg(f"First run for pair [{pair.name}] — initializing state...", verbose)
         copy_actions, conflicts = initial_sync(pair, active_local, active_onedrive, verbose)
+        # Preview choices count here too; a deletion is never chosen on a first sync.
+        copy_actions, conflicts, _, skipped_by_override = apply_overrides(
+            pair, copy_actions, conflicts, overrides or {}
+        )
         # One-sided files are copied before any dialog, so a file that arrives while the
         # user is asked is never overwritten by a copy planned earlier.
         written: dict[str, str] = {}
+        targets = scanned_signatures(scan_state)
         to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-            pair, copy_actions, verbose, dry_run, written=written
+            pair, copy_actions, verbose, dry_run, written=written, expected_targets=targets
         )
         decided: list[dict] = []
         resolved_actions, conflicts = resolve_conflicts_for_run(
@@ -2968,7 +3012,7 @@ def sync_pair(
         )
         replaced: set[str] = set()
         resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
-            pair, resolved_actions, verbose, dry_run, written=written, replaced=replaced
+            pair, resolved_actions, verbose, dry_run, written=written, replaced=replaced, expected_targets=targets
         )
         to_onedrive_files += resolved_onedrive
         to_local_files += resolved_local
@@ -2988,7 +3032,7 @@ def sync_pair(
                     next_state,
                     None,
                     written,
-                    paths_from_conflicts(conflicts) | set(failed_paths) | unreadable_paths,
+                    paths_from_conflicts(conflicts) | set(failed_paths) | unreadable_paths | skipped_by_override,
                 )
             except ScanIncompleteError as exc:
                 post_scan_error = str(exc)
@@ -3104,7 +3148,8 @@ def sync_pair(
     written: dict[str, str] = {}
     replaced: set[str] = set()
     to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-        pair, copy_actions, verbose, dry_run, written=written, replaced=replaced
+        pair, copy_actions, verbose, dry_run, written=written, replaced=replaced,
+        expected_targets=scanned_signatures(scan_state),
     )
     failed_paths |= copy_failed
     record_copied_decisions(decided, written, replaced)
@@ -3627,7 +3672,7 @@ def save_pending_deletions_from_results(
                     expected_signature=pair_state.get(
                         f"{state_side}_signatures", {}
                     ).get(rel_path),
-                    roots=planned_roots(result["pair"]),
+                    roots=tuple(root_identity(result["pair"])),
                 )
             )
     save_pending_deletion_snapshot(pending)
@@ -3674,7 +3719,7 @@ def plan_pending_deletions(
                     file=rel_path,
                     expected_hash=previous.get(state_side, {}).get(rel_path),
                     expected_signature=previous.get(signature_side, {}).get(rel_path),
-                    roots=planned_roots(pair),
+                    roots=tuple(root_identity(pair)),
                 )
             )
 
@@ -4005,17 +4050,10 @@ def restore_pending_deletions(
     return restored, failed
 
 
-def planned_roots(pair: SyncPair) -> tuple[str, ...]:
-    """The pair's two folders as they really are (links followed): a plan or a baseline is only
-    valid for these, also when a folder was replaced by a link elsewhere."""
-
-    return tuple(str(Path(folder).resolve()) for folder in (pair.local_dir, pair.onedrive_dir))
-
-
 def check_planned_folders(item: PendingDeletion, pair: SyncPair) -> None:
     """Refuse a planned deletion or restore once the pair points at other folders."""
 
-    if tuple(item.roots) != planned_roots(pair):
+    if list(item.roots) != root_identity(pair):
         raise RuntimeError(
             f"The folders of [{item.pair}] changed since the deletion was planned. Nothing was changed; "
             "sync again and review it again."
@@ -4516,9 +4554,29 @@ def has_both_versions(pair: SyncPair, conflict: dict) -> bool:
 
 
 def pair_roots(pair: SyncPair) -> list[str]:
-    """The pair's two folders; decisions and suggestions belong to them, not only to the pair's name."""
+    """The pair's two folders as they really are (links followed). Decisions, learned rules and
+    suggestions belong to them, not only to the pair's name."""
 
-    return [str(pair.local_dir), str(pair.onedrive_dir)]
+    roots = []
+    for folder in (pair.local_dir, pair.onedrive_dir):
+        try:
+            roots.append(str(Path(folder).resolve()))
+        except (OSError, RuntimeError):  # a link loop (RuntimeError on Python 3.9): unusable anyway
+            roots.append(str(folder))
+    return roots
+
+
+def root_identity(pair: SyncPair) -> list[str]:
+    """pair_roots plus the folders' file numbers: a baseline or a deletion plan is only valid for
+    these, so a folder replaced at the same path (or by a link elsewhere) is another folder."""
+
+    numbers = []
+    for folder in (pair.local_dir, pair.onedrive_dir):
+        try:
+            numbers.append(str(Path(folder).stat().st_ino))
+        except (OSError, RuntimeError):
+            numbers.append("")
+    return pair_roots(pair) + numbers
 
 
 def decision_entry(pair: SyncPair, conflict: dict, keep: str) -> dict:

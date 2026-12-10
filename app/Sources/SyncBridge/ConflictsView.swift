@@ -7,7 +7,7 @@ struct ConflictsView: View {
     @State private var selection: Conflict.ID?
     @State private var decisions: [Conflict.ID: String] = [:]
     @State private var result: String?
-    @State private var mergedTexts: [Conflict.ID: String] = [:]
+    @State private var mergedTexts: [Conflict.ID: (text: String, seen: SeenVersions)] = [:]
     /// The versions an AI answer or merge taken over was made for (none for choices made by hand).
     @State private var seen: [Conflict.ID: SeenVersions] = [:]
     @State private var aiAnswers: [Conflict.ID: String] = [:]
@@ -41,7 +41,7 @@ struct ConflictsView: View {
         }
         .sheet(item: $proposal) { proposal in
             MergeReviewView(proposal: proposal) { text in
-                mergedTexts[proposal.id] = text
+                mergedTexts[proposal.id] = (text, proposal.seen)
                 choose(proposal.id, "merged", seen: proposal.seen)
                 self.proposal = nil
             } onCancel: {
@@ -149,8 +149,8 @@ struct ConflictsView: View {
                         Button(conflict.keepTitle("local")) { decide(conflict, "local") }
                             .disabled(conflict.local == nil && conflict.onedrive == nil)
                         Button(conflict.keepTitle("onedrive")) { decide(conflict, "onedrive") }
-                        if mergedTexts[conflict.id] != nil {
-                            Button(conflict.keepTitle("merged")) { decide(conflict, "merged") }
+                        if let merge = mergedTexts[conflict.id] {
+                            Button(conflict.keepTitle("merged")) { decide(conflict, "merged", seen: merge.seen) }
                         }
                         Button("Skip") { choose(conflict.id, nil); selectNext(after: conflict) }
                     }
@@ -353,7 +353,7 @@ struct ConflictsView: View {
                 let batch = model.conflicts.compactMap { conflict in
                     decisions[conflict.id].map { keep in
                         ConflictDecision(pair: conflict.pair, file: conflict.file, keep: keep,
-                                         mergedText: keep == "merged" ? mergedTexts[conflict.id] : nil,
+                                         mergedText: keep == "merged" ? mergedTexts[conflict.id]?.text : nil,
                                          expected: seen[conflict.id])
                     }
                 }
