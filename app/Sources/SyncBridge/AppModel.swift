@@ -16,7 +16,7 @@ final class AppModel: ObservableObject {
     /// Rules the engine suggests from the user's own decisions; shown in the Conflicts window.
     @Published var ruleSuggestions: [RuleSuggestion] = []
     /// The rule approved last in the Conflicts window, so an open Settings window takes it over.
-    @Published var approvedRule: RuleSuggestion?
+    @Published var approvedRule: ApprovedRule?
 
     static let realtimeKey = "realtimeSync"
     static let realtimeDelayKey = "realtimeDelaySeconds"
@@ -95,8 +95,12 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(settingsTab, forKey: "settingsTab") }
     }
 
-    /// Changes how often the scheduled sync runs (saved in the config).
+    /// Changes how often the scheduled sync runs (saved in the config). Waits while a suggested
+    /// rule is added or Settings saves, so neither change overwrites the other.
     func setInterval(_ minutes: Int) async {
+        while isWorking { try? await Task.sleep(nanoseconds: 200_000_000) }
+        isWorking = true
+        defer { isWorking = false }
         do {
             var config = try await engine.loadConfig()
             config["sync_interval_minutes"] = minutes
@@ -302,11 +306,18 @@ final class AppModel: ObservableObject {
         conflict.local != nil && conflict.onedrive != nil && !conflict.isNameConflict
     }
 
-    /// The AI's view of one conflict: what each side changed and which version it would keep.
-    /// Asked for by the user, not saved, and never applied without the user's choice.
-    func explain(_ conflict: Conflict) async throws -> AIDecision {
+    /// The AI's view of one conflict: what each side changed and which version it would keep,
+    /// with the texts it saw. Asked for by the user, not saved, and never applied without the user's choice.
+    func explain(_ conflict: Conflict) async throws -> (texts: ConflictTexts, decision: AIDecision) {
         let texts = try await loadConflictTexts(conflict)
-        return try await AIAssistant().explain(texts, local: conflict.local, onedrive: conflict.onedrive)
+        return (texts, try await AIAssistant().explain(texts, local: conflict.local, onedrive: conflict.onedrive))
+    }
+
+    /// True when both versions still read exactly as the AI saw them.
+    func isUnchanged(_ conflict: Conflict, since texts: ConflictTexts) async -> Bool {
+        guard let now = try? await loadConflictTexts(conflict) else { return false }
+        return now.localText == texts.localText && now.onedriveText == texts.onedriveText
+            && now.truncated == texts.truncated
     }
 
     // MARK: Rule suggestions
@@ -319,8 +330,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Approves or rejects a suggestion; an approved rule closes matching conflicts on the next sync,
-    /// which starts right away. Returns an error text, or nil.
+    /// Approves or rejects a suggestion; an approved rule closes matching conflicts on the next sync
+    /// of its pair, which starts right away. Returns an error text, or nil.
     func answer(_ suggestion: RuleSuggestion, approve: Bool) async -> String? {
         isWorking = true
         defer { isWorking = false }
@@ -332,8 +343,8 @@ final class AppModel: ObservableObject {
         }
         await loadRuleSuggestions()
         if approve {
-            approvedRule = suggestion
-            await syncNow()
+            approvedRule = ApprovedRule(suggestion: suggestion)
+            await syncNow(pairs: [suggestion.pair])
             await loadConflicts()
         }
         return nil

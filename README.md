@@ -49,11 +49,14 @@ deletions, and stops to ask whenever something could lose data.
   own changes, it tells you a merge is needed.
 - **Suggested rules**: SyncBridge remembers how you resolve conflicts. When you kept the same
   side in at least 10 conflicts of one folder of a pair in the last 90 days (you can change the
-  number in Settings › Conflicts), and never the other side, it suggests a folder rule for that
-  pair only ("Keep the laptop version in Projects/App"). Folders that tools write
+  number in Settings › Conflicts), never the other side and never merged both, it suggests a
+  folder rule for that pair only ("Keep the version from this Mac in Projects/App"). The
+  decisions belong to the pair's two folders: after you point a pair at other folders, it starts
+  learning again. Folders that tools write
   to (logs, caches, `node_modules`, `DerivedData`) get a suggestion to stop syncing them in that
   pair (added to the pair's filter) once they cause conflicts. A notification announces each new suggestion once; it shows how many open
-  conflicts it would close. Nothing changes until you click *Add Rule* in the Conflicts window;
+  conflicts it would close. Nothing changes until you click *Add Rule* in the Conflicts window,
+  which then syncs that pair only;
   *Don't Suggest* means it never comes back. Deletions and name conflicts never count as evidence.
 - **No conflicts from files saved during a sync**: when a file is saved again while a sync
   is still running, the next sync simply copies the newer save instead of reporting a

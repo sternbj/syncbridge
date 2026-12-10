@@ -586,6 +586,43 @@ def should_exclude_directory(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in config.exclude_dirs)
 
 
+def is_excluded_dir(rel_dir: str, pair_filter: PairFilter | None = None) -> bool:
+    """True when the scan skips this folder (not looking at the folders above it)."""
+
+    return (
+        should_exclude_directory(PurePosixPath(rel_dir).name)
+        or should_exclude_rel_path(rel_dir + "/")
+        or bool(pair_filter and pair_filter.excludes_path(rel_dir + "/", is_dir=True))
+    )
+
+
+def is_excluded_folder(pair_filter: PairFilter | None, folder: str, cache: dict[str, bool] | None = None) -> bool:
+    """True when the scan skips this folder or one above it.
+
+    cache keeps the answers per folder while one list of paths is checked with the same settings.
+    """
+
+    if folder in ("", "."):
+        return False
+    if cache is not None and folder in cache:
+        return cache[folder]
+    parent = folder.rsplit("/", 1)[0] if "/" in folder else ""
+    excluded = is_excluded_folder(pair_filter, parent, cache) or is_excluded_dir(folder, pair_filter)
+    if cache is not None:
+        cache[folder] = excluded
+    return excluded
+
+
+def is_excluded_file(rel_path: str, pair_filter: PairFilter | None = None) -> bool:
+    """True when the scan skips this file by its name, a path pattern or the pair's filter."""
+
+    return (
+        should_exclude(PurePosixPath(rel_path).name)
+        or should_exclude_rel_path(rel_path)
+        or bool(pair_filter and pair_filter.excludes_path(rel_path))
+    )
+
+
 def rel_path_matches_pattern(rel_path: str, pattern: str) -> bool:
     normalized = rel_path.replace(os.sep, "/")
     candidates = {normalized, normalized.rstrip("/"), normalized.rstrip("/") + "/"}
@@ -676,27 +713,14 @@ def fast_scan_directory(
         dirs[:] = [
             directory
             for directory in dirs
-            if not should_exclude_directory(directory)
-            and not should_exclude_rel_path(
-                str((Path(root) / directory).relative_to(base_dir)) + "/"
-            )
-            and not (
-                path_filter
-                and path_filter.excludes_path(
-                    str((Path(root) / directory).relative_to(base_dir)) + "/", is_dir=True
-                )
-            )
+            if not is_excluded_dir(str((Path(root) / directory).relative_to(base_dir)), path_filter)
         ]
         if dirs_out is not None:
             dirs_out.update(str((Path(root) / directory).relative_to(base_dir)) for directory in dirs)
         for name in files:
-            if should_exclude(name):
-                continue
             full_path = Path(root) / name
             rel_path = str(full_path.relative_to(base_dir))
-            if should_exclude_rel_path(rel_path) or full_path.is_symlink():
-                continue
-            if path_filter and path_filter.excludes_path(rel_path):
+            if is_excluded_file(rel_path, path_filter) or full_path.is_symlink():
                 continue
             try:
                 stat = full_path.stat()
@@ -1240,12 +1264,14 @@ def _osascript_with_tempfile(
         ) as handle:
             handle.write(message)
             tmp_path = handle.name
-        buttons_str = ", ".join(f'"{button}"' for button in buttons)
-        script = f"""set msgText to read POSIX file "{tmp_path}" as «class utf8»
-display dialog msgText with title "{title}" buttons {{{buttons_str}}} default button "{default_button}"{dialog_icon_clause()}
-return button returned of result"""
+        # Texts go in as arguments, never into the script: a place name can hold quotes.
+        script = f"""on run argv
+set msgText to read POSIX file (item 1 of argv) as «class utf8»
+display dialog msgText with title (item 2 of argv) buttons (items 4 thru -1 of argv) default button (item 3 of argv){dialog_icon_clause()}
+return button returned of result
+end run"""
         result = subprocess.run(
-            ["osascript", "-e", script],
+            ["osascript", "-e", script, tmp_path, title, default_button, *buttons],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -2314,16 +2340,24 @@ def filter_excluded_state(
     if pair_state is None:
         return None
     filtered = dict(pair_state)
+    folder_cache: dict[str, bool] = {}
     for name in STATE_PATH_FIELDS:
         values = pair_state.get(name, {})
-        filtered[name] = {path: value for path, value in values.items() if not is_left_out(path, pair)}
+        filtered[name] = {
+            path: value for path, value in values.items() if not is_left_out(path, pair, folder_cache)
+        }
     return filtered
 
 
-def is_left_out(rel_path: str, pair: SyncPair | None = None) -> bool:
-    """True when a path is excluded by a path pattern or by the pair's filter."""
+def is_left_out(rel_path: str, pair: SyncPair | None = None, folder_cache: dict[str, bool] | None = None) -> bool:
+    """True when a sync scan skips this file path: its folder, its name, a path pattern or the pair's filter.
 
-    return should_exclude_rel_path(rel_path) or bool(pair and pair.filter.excludes_path(rel_path))
+    Size and age filters need the file itself; see PairFilter.excludes_file.
+    """
+
+    pair_filter = pair.filter if pair else None
+    folder = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+    return is_excluded_folder(pair_filter, folder, folder_cache) or is_excluded_file(rel_path, pair_filter)
 
 
 def preserve_state_for_paths(
@@ -2569,8 +2603,9 @@ def _resolve_conflicts_interactive(
             continue
         direction = show_conflict_dialog(pair, conflict, verbose, dry_run)
         rel_path = conflict["file"]
-        if direction in ("local", "onedrive") and decided is not None:
-            decided.append(decision_entry(pair.name, conflict, direction))
+        # a side deleted while the dialog was open makes it a restore, not a choice
+        if direction in ("local", "onedrive") and decided is not None and has_both_versions(pair, conflict):
+            decided.append(decision_entry(pair, conflict, direction))
         if direction == "local":
             copy_actions.append(("copy_local_to_onedrive", rel_path))
             log_msg(f"  RESOLVED [{pair.name}] kept local: {rel_path}", verbose)
@@ -3561,7 +3596,10 @@ def group_pending_deletions(
     pending: list[PendingDeletion],
 ) -> list[DeletionGroup]:
     grouped: dict[tuple[str, str, str], DeletionGroup] = {}
+    known_pairs = {pair.key for pair in require_config().pairs}
     for item in pending:
+        if item.pair not in known_pairs:  # the pair was removed or renamed in Settings
+            continue
         staged = staged_exclusion_for_path(item.pair, item.file)
         if staged:
             group_path = staged.root
@@ -3888,11 +3926,12 @@ def apply_approved_deletions(
     pair_states = (load_state() or {"pairs": {}}).get("pairs", {})
     validated: list[tuple[PendingDeletion, Path]] = []
     for item in approved:
-        if is_left_out(item.file, get_pair_by_name(item.pair)):
+        pair = get_pair_by_name(item.pair)
+        target, counterpart = pending_deletion_paths(item)
+        if is_left_out(item.file, pair) or (target.exists() and pair.filter.excludes_file(target.stat())):
             raise RuntimeError(
                 f"[{item.pair}] {item.file} is excluded from syncing now. Nothing was deleted."
             )
-        target, counterpart = pending_deletion_paths(item)
         if counterpart.exists() or not target.exists():
             raise RuntimeError(
                 f"The deletion plan changed for [{item.pair}] {item.file}. Nothing was deleted."
@@ -4080,11 +4119,19 @@ def review_pending_deletions_interactive(verbose: bool = False) -> int:
             print("Deletion review cancelled. Nothing was changed.")
             return 0
 
-        deleted, failed, activated = apply_approved_deletions(
-            selected_items,
-            confirmed=True,
-            verbose=verbose,
-        )
+        reload_config()  # exclusions may have been saved while the dialogs were open
+        try:
+            deleted, failed, activated = apply_approved_deletions(
+                selected_items,
+                confirmed=True,
+                verbose=verbose,
+            )
+        except RuntimeError as exc:
+            _osascript_with_tempfile(
+                str(exc), title="Deletion Review Stopped", buttons=["OK"], default_button="OK", timeout=300
+            )
+            print(exc)
+            return 2
         show_deletion_review_result(deleted, failed, activated, review_file)
         print(
             f"Deletion review complete: {len(deleted)} deleted, "
@@ -4251,9 +4298,7 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
             if conflict is None:
                 raise ValueError("Conflict is no longer open")
             pair = get_pair_by_name(decision["pair"])
-            both_versions = not conflict.get("related_file") and all(
-                path.exists() for path in conflict_paths(pair, decision["file"]).values()
-            )
+            both_versions = has_both_versions(pair, conflict)
             if decision["keep"] == "merged":
                 if conflict.get("related_file"):
                     raise ValueError("Name conflicts can't be merged; keep one version")
@@ -4272,7 +4317,7 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
         resolved_ids.add(identity)
         affected_by_pair.setdefault(decision["pair"], set()).update(affected)
         if both_versions:  # a side deleted meanwhile makes it a deletion, not a choice
-            decided.append(decision_entry(decision["pair"], conflict, decision["keep"]))
+            decided.append(decision_entry(pair, conflict, decision["keep"]))
         log_msg(f"  RESOLVED [{decision['pair']}] kept {decision['keep']}: {decision['file']}")
 
     save_conflicts(
@@ -4292,6 +4337,7 @@ GENERATED_DIR_NAMES = {
     "logs", "cache", ".cache", "__pycache__", "node_modules", "DerivedData", ".next", "coverage",
 }
 NAME_CONFLICT_REASON = "Name differs by case or Unicode normalization"
+CHOICES = ("local", "onedrive", "merged")
 
 
 def decisions_file() -> Path:
@@ -4325,10 +4371,25 @@ def load_decisions() -> list[dict]:
     return kept
 
 
-def decision_entry(pair_name: str, conflict: dict, keep: str) -> dict:
+def has_both_versions(pair: SyncPair, conflict: dict) -> bool:
+    """True when both versions of a (non-name) conflict still exist: only then is keeping one a choice."""
+
+    return not conflict.get("related_file") and all(
+        path.exists() for path in conflict_paths(pair, conflict["file"]).values()
+    )
+
+
+def pair_roots(pair: SyncPair) -> list[str]:
+    """The pair's two folders; decisions and suggestions belong to them, not only to the pair's name."""
+
+    return [str(pair.local_dir), str(pair.onedrive_dir)]
+
+
+def decision_entry(pair: SyncPair, conflict: dict, keep: str) -> dict:
     return {
         "date": datetime.now().isoformat(timespec="seconds"),
-        "pair": pair_name,
+        "pair": pair.name,
+        "roots": pair_roots(pair),
         "file": conflict["file"],
         "reason": conflict.get("reason", ""),
         "keep": keep,
@@ -4367,16 +4428,16 @@ def save_suggestion_statuses(statuses: dict[str, dict]) -> None:
     atomic_write_json(rule_suggestions_file(), {"suggestions": statuses})
 
 
-def keeps_a_version(decision: dict) -> bool:
-    """A decision that kept one of two existing versions: evidence for a keep rule.
+def is_a_choice(decision: dict) -> bool:
+    """A decision between two existing versions: kept one (evidence for a keep rule) or merged them.
 
-    Accepting or undoing a deletion and picking a name are different questions, and a
-    keep rule never deletes, so those decisions don't count.
+    A merge counts against a keep rule. Accepting or undoing a deletion and picking a name
+    are different questions, and a keep rule never deletes, so those decisions don't count.
     """
 
     reason = decision.get("reason", "")
     return (
-        decision.get("keep") in ("local", "onedrive")
+        decision.get("keep") in CHOICES
         and "deleted" not in reason.casefold()
         and reason != NAME_CONFLICT_REASON
     )
@@ -4394,7 +4455,7 @@ def unanimous_folders(decisions: list[dict]) -> list[tuple[str, str, int]]:
     for decision in decisions:
         parts = PurePosixPath(decision["file"]).parts[:-1]
         for depth in range(1, len(parts) + 1):
-            side_counts = counts.setdefault("/".join(parts[:depth]), {"local": 0, "onedrive": 0})
+            side_counts = counts.setdefault("/".join(parts[:depth]), dict.fromkeys(CHOICES, 0))
             side_counts[decision["keep"]] += 1
 
     def total(folder: str) -> int:
@@ -4406,7 +4467,8 @@ def unanimous_folders(decisions: list[dict]) -> list[tuple[str, str, int]]:
     def unanimous(folder: str | None) -> bool:
         return (
             folder is not None
-            and min(counts[folder].values()) == 0
+            and counts[folder]["merged"] == 0
+            and min(counts[folder]["local"], counts[folder]["onedrive"]) == 0
             and total(folder) >= minimum
         )
 
@@ -4441,14 +4503,6 @@ def generated_folder(rel_path: str) -> str | None:
     return None
 
 
-def is_excluded_folder(pair: SyncPair, folder: str) -> bool:
-    """True when a folder is already left out by a folder name, a path pattern or the pair's filter."""
-
-    return any(should_exclude_directory(name) for name in PurePosixPath(folder).parts) \
-        or should_exclude_rel_path(folder + "/") \
-        or pair.filter.excludes_path(folder + "/", is_dir=True)
-
-
 def has_padded_name(folder: str) -> bool:
     """True when a folder name starts or ends with a space.
 
@@ -4467,9 +4521,10 @@ def would_keep(pair: SyncPair, conflict: dict, side: str) -> bool:
     return conflict_paths(pair, conflict["file"])[side].exists()
 
 
-def rule_suggestion(kind: str, pair: str, pattern: str, rule: str, title: str, detail: str, **counts) -> dict:
-    identity = hashlib.sha1(f"{kind}|{pair}|{pattern}|{rule}".encode()).hexdigest()[:12]
-    return {"id": identity, "kind": kind, "pair": pair, "pattern": pattern, "rule": rule,
+def rule_suggestion(kind: str, pair: SyncPair, pattern: str, rule: str, title: str, detail: str, **counts) -> dict:
+    roots = "|".join(pair_roots(pair))
+    identity = hashlib.sha1(f"{kind}|{pair.name}|{roots}|{pattern}|{rule}".encode()).hexdigest()[:12]
+    return {"id": identity, "kind": kind, "pair": pair.name, "pattern": pattern, "rule": rule,
             "title": title, "detail": detail, **counts}
 
 
@@ -4488,10 +4543,16 @@ def suggest_rules() -> list[dict]:
     open_conflicts = load_conflicts()
     suggestions = []
     for pair in require_config().pairs:
-        pair_decisions = [d for d in decisions if d.get("pair") == pair.name]
+        pair_decisions = [
+            d for d in decisions if d.get("pair") == pair.name and d.get("roots") == pair_roots(pair)
+        ]
         pair_conflicts = [c for c in open_conflicts if c.get("pair") == pair.name]
-        for folder, side, count in unanimous_folders([d for d in pair_decisions if keeps_a_version(d)]):
-            if has_padded_name(folder) or folder_rule_for(folder + "/", pair.name) is not None:
+        for folder, side, count in unanimous_folders([d for d in pair_decisions if is_a_choice(d)]):
+            if (
+                has_padded_name(folder)
+                or is_excluded_folder(pair.filter, folder)
+                or folder_rule_for(folder + "/", pair.name) is not None
+            ):
                 continue
             pattern = glob.escape(folder) + "/**"
             closes = sum(
@@ -4500,7 +4561,7 @@ def suggest_rules() -> list[dict]:
             )
             label = side_names(pair)[side]
             suggestions.append(rule_suggestion(
-                "folder_rule", pair.name, pattern, f"keep_{side}",
+                "folder_rule", pair, pattern, f"keep_{side}",
                 f'Keep the version from {label} in "{folder}" ({pair.name})',
                 f"You kept the version from {label} in all {count} conflicts there in the last "
                 f"{DECISION_HISTORY_DAYS} days. This would close {plural(closes, 'open conflict')} now. "
@@ -4511,14 +4572,14 @@ def suggest_rules() -> list[dict]:
         for source, items in (("decisions", pair_decisions), ("open_conflicts", pair_conflicts)):
             for item in items:
                 folder = generated_folder(item.get("file", ""))
-                if folder and not has_padded_name(folder) and not is_excluded_folder(pair, folder):
+                if folder and not has_padded_name(folder) and not is_excluded_folder(pair.filter, folder):
                     entry = generated.setdefault(folder, {"decisions": 0, "open_conflicts": 0})
                     entry[source] += 1
         for folder, found in sorted(generated.items()):
             if sum(found.values()) < RULE_SUGGESTION_MIN_GENERATED:
                 continue
             suggestions.append(rule_suggestion(
-                "exclude", pair.name, glob.escape(folder) + "/**", "",
+                "exclude", pair, glob.escape(folder) + "/**", "",
                 f'Stop syncing "{folder}" ({pair.name})',
                 f"Tools write the files there (logs or caches), and {plural(sum(found.values()), 'conflict')} "
                 f"came from it. Excluded files are left alone on both sides, never deleted. "
@@ -4929,7 +4990,7 @@ def run_locked(action, wait_seconds: float = APP_LOCK_WAIT_SECONDS) -> int:
     finally:
         release_lock(lock_fd)
     print_json(result)
-    return 2 if result.get("failed") else 0
+    return 2 if result.get("failed") or result.get("errors") else 0
 
 
 def run_cli_locked(action):

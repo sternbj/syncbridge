@@ -47,7 +47,7 @@ struct SettingsView: View {
         .frame(minWidth: 760, minHeight: 480)
         .task { await load() }
         .onChange(of: model.approvedRule) { approved in
-            if let approved, loaded { draft.adopt(approved) }
+            if let approved, loaded { draft.adopt(approved.suggestion) }
         }
         .modifier(StarPromptModifier())
     }

@@ -206,6 +206,13 @@ struct RuleSuggestion: Decodable, Identifiable, Hashable {
     let openConflicts: Int
 }
 
+/// One approval of a suggestion. Every approval is new, even of the same rule, so an open
+/// Settings window takes it over again after the rule was removed there.
+struct ApprovedRule: Equatable {
+    let id = UUID()
+    let suggestion: RuleSuggestion
+}
+
 struct ConflictDecision: Encodable {
     let pair: String
     let file: String

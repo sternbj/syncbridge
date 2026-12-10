@@ -10,7 +10,7 @@ struct ConflictsView: View {
     @State private var mergedTexts: [Conflict.ID: String] = [:]
     @State private var aiAnswers: [Conflict.ID: String] = [:]
     /// AI answers with the conflict as it was when asked; shown only while it is unchanged.
-    @State private var aiViews: [Conflict.ID: (asked: Conflict, decision: AIDecision)] = [:]
+    @State private var aiViews: [Conflict.ID: (asked: Conflict, texts: ConflictTexts, decision: AIDecision)] = [:]
     @State private var aiBusy: Conflict.ID?
     @State private var proposal: MergeProposal?
     @AppStorage(AppModel.realtimeKey) private var realtime = false
@@ -242,7 +242,7 @@ struct ConflictsView: View {
                             .bold()
                         Spacer()
                         if view.keep != "ask" {
-                            Button("Use") { decide(conflict, view.keep) }
+                            Button("Use") { Task { await use(answer, for: conflict) } }
                         }
                     }
                     if !view.reason.isEmpty { Text(view.reason) }
@@ -270,10 +270,21 @@ struct ConflictsView: View {
         defer { aiBusy = nil }
         aiAnswers[conflict.id] = nil
         do {
-            aiViews[conflict.id] = (conflict, try await model.explain(conflict))
+            let (texts, decision) = try await model.explain(conflict)
+            aiViews[conflict.id] = (conflict, texts, decision)
         } catch {
             aiAnswers[conflict.id] = "AI help failed: \(error.localizedDescription)"
         }
+    }
+
+    /// Takes over the AI's choice only if both versions still read as the AI saw them.
+    private func use(_ answer: (asked: Conflict, texts: ConflictTexts, decision: AIDecision), for conflict: Conflict) async {
+        guard await model.isUnchanged(conflict, since: answer.texts) else {
+            aiViews[conflict.id] = nil
+            aiAnswers[conflict.id] = "The file changed since the AI read it. Ask again."
+            return
+        }
+        decide(conflict, answer.decision.keep)
     }
 
     private func proposeMerge(_ conflict: Conflict) async {

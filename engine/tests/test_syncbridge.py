@@ -2723,6 +2723,8 @@ class RuleSuggestionTests(OptionTestBase):
         self.assertEqual(sorted(result["done"]), sorted(files))
 
     def write_decisions(self, entries):
+        for entry in entries:  # recorded for the pair's folders as they are now
+            entry.setdefault("roots", sync.pair_roots(sync.get_pair_by_name(entry["pair"])))
         sync.atomic_write_json(sync.decisions_file(), {"decisions": entries})
 
     def app_files(self, count, folder="Projects/App"):
@@ -3013,25 +3015,121 @@ class RuleSuggestionTests(OptionTestBase):
         kept = [path.read_bytes() for path in sync.trash_root().rglob("a.txt")]
         self.assertEqual(kept, [b"cloud Projects/App/a.txt"])
 
+    def plan_a_deletion_in_tool_logs(self):
+        self.use_pair()
+        sync.CONFIG.exclude_path_patterns = sync.DEFAULT_EXCLUDE_PATH_PATTERNS
+        sync.CONFIG.exclude_dirs = set(sync.DEFAULT_EXCLUDE_DIRS)
+        self.write_both("Tool/logs/pending.txt", b"log")
+        sync.save_state({"Test": self.baseline()})
+        (self.local / "Tool/logs/pending.txt").unlink()
+        pending, _ = sync.plan_pending_deletions()
+        sync.save_pending_deletion_snapshot(pending)
+        return pending
+
     def test_a_confirmed_deletion_in_a_folder_excluded_since_deletes_nothing(self):
-        for excluded_by in ("pair filter", "exclude pattern"):
+        exclusions = {
+            "pair filter": lambda: self.use_pair(filter=sync.PairFilter(exclude=("Tool/logs/**",))),
+            "pair filter, plain folder": lambda: self.use_pair(filter=sync.PairFilter(exclude=("Tool/logs",))),
+            "size filter": lambda: self.use_pair(filter=sync.PairFilter(min_size_bytes=1000)),
+            "exclude pattern": lambda: setattr(
+                sync.CONFIG, "exclude_path_patterns", (*sync.DEFAULT_EXCLUDE_PATH_PATTERNS, "Tool/logs/**")),
+            "folder name": lambda: setattr(sync.CONFIG, "exclude_dirs", {*sync.DEFAULT_EXCLUDE_DIRS, "logs"}),
+        }
+        for excluded_by, exclude in exclusions.items():
             with self.subTest(excluded_by=excluded_by):
-                self.use_pair()
-                sync.CONFIG.exclude_path_patterns = sync.DEFAULT_EXCLUDE_PATH_PATTERNS
-                self.write_both("Tool/logs/pending.txt", b"log")
-                sync.save_state({"Test": self.baseline()})
-                (self.local / "Tool/logs/pending.txt").unlink()
-                pending, _ = sync.plan_pending_deletions()
-                sync.save_pending_deletion_snapshot(pending)
-                if excluded_by == "pair filter":
-                    self.use_pair(filter=sync.PairFilter(exclude=("Tool/logs/**",)))
-                else:
-                    sync.CONFIG.exclude_path_patterns = (*sync.DEFAULT_EXCLUDE_PATH_PATTERNS, "Tool/logs/**")
+                pending = self.plan_a_deletion_in_tool_logs()
+                exclude()
 
                 with self.assertRaises(RuntimeError):
                     sync.apply_approved_deletions(pending, confirmed=True)
 
                 self.assertTrue((self.cloud / "Tool/logs/pending.txt").exists())
+
+    def test_the_deletion_review_dialog_uses_an_exclusion_saved_while_it_was_open(self):
+        self.write_config()
+        self.plan_a_deletion_in_tool_logs()
+
+        def excluded_while_confirming(*args):
+            pairs = [{"name": "Test", "local": str(self.local), "onedrive": str(self.cloud),
+                      "filter": {"exclude": ["Tool/logs"]}}]
+            self.write_config(pairs=pairs)
+            return True
+
+        with mock.patch.object(sync, "choose_deletion_groups_dialog", side_effect=lambda groups: groups), \
+                mock.patch.object(sync, "choose_review_action", return_value="delete"), \
+                mock.patch.object(sync, "confirm_selected_deletions", side_effect=excluded_while_confirming), \
+                mock.patch.object(sync, "_osascript_with_tempfile", return_value=""), \
+                mock.patch("builtins.print"):
+            sync.review_pending_deletions_interactive()
+
+        self.assertTrue((self.cloud / "Tool/logs/pending.txt").exists())
+
+    def test_pending_deletions_of_a_removed_pair_do_not_break_the_list(self):
+        self.plan_a_deletion_in_tool_logs()
+        self.add_other_pair()
+        sync.CONFIG.pairs = [sync.CONFIG.pairs[1]]  # "Test" was removed in Settings
+
+        self.assertEqual(sync.deletions_payload(), [])
+
+    def test_a_side_deleted_while_the_dialog_is_open_does_not_count(self):
+        self.write_both("Projects/App/a.txt", b"base")
+        previous = self.baseline()
+        (self.local / "Projects/App/a.txt").write_bytes(b"local edit")
+        (self.cloud / "Projects/App/a.txt").write_bytes(b"cloud edit")
+
+        def cloud_copy_deleted_meanwhile(*args, **kwargs):
+            (self.cloud / "Projects/App/a.txt").unlink()
+            return "local"
+
+        with mock.patch.object(sync, "show_conflict_dialog", side_effect=cloud_copy_deleted_meanwhile):
+            sync.sync_pair(self.pair, previous, "test", no_delete=True, interactive=True)
+
+        self.assertEqual(sync.load_decisions(), [])
+
+    def test_decisions_count_only_for_the_folders_they_were_made_in(self):
+        self.decide("local", *self.app_files(5))
+        self.assertEqual(len(sync.suggest_rules()), 1)
+        moved = self.root / "moved-cloud"
+        moved.mkdir()
+        sync.CONFIG.pairs = [sync.SyncPair("Test", self.local, moved)]  # same name, other folder
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_a_merged_decision_blocks_a_keep_rule(self):
+        self.decide("local", *self.app_files(5))
+        self.open_conflicts("Projects/App/src/merged.txt")
+        sync.resolve_conflicts_batch(
+            [{"pair": "Test", "file": "Projects/App/src/merged.txt", "keep": "merged", "merged_text": "both"}]
+        )
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_no_folder_rule_is_suggested_for_an_excluded_folder(self):
+        self.decide("local", *self.app_files(5))
+        self.use_pair(filter=sync.PairFilter(exclude=("Projects/App",)))
+
+        self.assertEqual(sync.suggest_rules(), [])
+
+    def test_a_refused_approval_exits_with_an_error(self):
+        self.write_config()
+        argv = ["syncbridge", "--config", str(sync.CONFIG.config_path), "--approve-rule", "unknown"]
+        with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"), \
+                self.assertRaises(SystemExit) as stopped:
+            sync.main()
+
+        self.assertEqual(stopped.exception.code, 2)
+
+    def test_dialog_texts_with_quotes_reach_the_dialog_as_text(self):
+        with mock.patch.object(sync.subprocess, "run") as run:
+            run.return_value = mock.Mock(stdout="Keep External drive \"Backup\"\n")
+            answer = sync._osascript_with_tempfile(
+                "Hello", 'Title "x"', ['Keep External drive "Backup"', "Skip"], "Skip")
+
+        command = run.call_args.args[0]
+        self.assertNotIn("Backup", command[2])  # not part of the script
+        self.assertIn('Keep External drive "Backup"', command)
+        self.assertIn('Title "x"', command)
+        self.assertEqual(answer, 'Keep External drive "Backup"')
 
     def test_a_failed_interactive_copy_is_not_recorded(self):
         self.write_both("Projects/App/a.txt", b"base")

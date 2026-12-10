@@ -50,4 +50,12 @@ import Testing
         #expect(open.folderRules.first?.pair == "Arbeit")
         #expect(open.pairs.first?.exclude == "Tool/logs/**")
     }
+
+    @Test func approvingTheSameRuleAgainIsANewApproval() throws {
+        let rule = try Self.suggestion(kind: "folder_rule", pattern: "Projects/**", rule: "keep_local")
+
+        // An open Settings window reacts to a change; removing the rule there and approving it
+        // again must reach it too.
+        #expect(ApprovedRule(suggestion: rule) != ApprovedRule(suggestion: rule))
+    }
 }
