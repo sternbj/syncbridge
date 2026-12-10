@@ -4340,7 +4340,7 @@ def restore_pending_deletions(
             log_msg(f"  Restore skipped, plan changed [{item.pair}] {item.file}", verbose)
             failed.append(item)
             continue
-        if copy_file(source_base, destination_base, item.file, verbose):
+        if copy_file(source_base, destination_base, item.file, verbose, expected_target=None):
             restored.append(item)
             affected_by_pair.setdefault(item.pair, set()).add(item.file)
         else:
@@ -5413,7 +5413,7 @@ def reconcile_missing_conflicts() -> tuple[list[dict], list[dict]]:
             )
             remaining.append(failed)
             continue
-        if not copy_file(source_base, destination_base, rel_path, verbose=True):
+        if not copy_file(source_base, destination_base, rel_path, verbose=True, expected_target=None):
             failed = dict(conflict)
             failed["reason"] = "Non-destructive reconciliation copy failed"
             remaining.append(failed)
