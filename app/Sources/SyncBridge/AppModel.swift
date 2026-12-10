@@ -335,15 +335,20 @@ final class AppModel: ObservableObject {
     func answer(_ suggestion: RuleSuggestion, approve: Bool) async -> String? {
         isWorking = true
         defer { isWorking = false }
+        defer { Task { await loadRuleSuggestions() } } // also after an error: the list may be stale
         do {
             let result = try await engine.answer(suggestion, approve: approve)
             if let error = result.error ?? result.errors?.first { return error }
         } catch {
             return error.localizedDescription
         }
-        await loadRuleSuggestions()
         if approve {
             approvedRule = ApprovedRule(suggestion: suggestion)
+            // The status check may have seen the approval's lock as a running sync; wait it out.
+            for _ in 0..<900 where isSyncing { // at most 15 minutes, like the engine's wait for the lock
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await refreshStatus()
+            }
             await syncNow(pairs: [suggestion.pair])
             await loadConflicts()
         }

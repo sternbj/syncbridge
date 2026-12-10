@@ -14,6 +14,7 @@ import argparse
 import difflib
 import fcntl
 import fnmatch
+import functools
 import glob
 import hashlib
 import json
@@ -181,11 +182,11 @@ class PairFilter:
     max_age_days: int = 0
 
     def excludes_path(self, rel_path: str, is_dir: bool = False) -> bool:
-        if any(rel_path_matches_pattern(rel_path, pattern) for pattern in self.exclude):
+        if matches_any_pattern(rel_path, self.exclude):
             return True
         if is_dir or not self.include:
             return False
-        return not any(rel_path_matches_pattern(rel_path, pattern) for pattern in self.include)
+        return not matches_any_pattern(rel_path, self.include)
 
     def excludes_file(self, stat: os.stat_result) -> bool:
         if self.min_size_bytes and stat.st_size < self.min_size_bytes:
@@ -588,14 +589,14 @@ def should_exclude(name: str) -> bool:
 
 def should_exclude_directory(name: str) -> bool:
     config = require_config()
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in config.exclude_dirs)
+    return bool(name_regex(tuple(sorted(config.exclude_dirs))).match(name))
 
 
 def is_excluded_dir(rel_dir: str, pair_filter: PairFilter | None = None) -> bool:
     """True when the scan skips this folder (not looking at the folders above it)."""
 
     return (
-        should_exclude_directory(PurePosixPath(rel_dir).name)
+        should_exclude_directory(rel_dir.rsplit("/", 1)[-1])
         or should_exclude_rel_path(rel_dir + "/")
         or bool(pair_filter and pair_filter.excludes_path(rel_dir + "/", is_dir=True))
     )
@@ -622,10 +623,36 @@ def is_excluded_file(rel_path: str, pair_filter: PairFilter | None = None) -> bo
     """True when the scan skips this file by its name, a path pattern or the pair's filter."""
 
     return (
-        should_exclude(PurePosixPath(rel_path).name)
+        should_exclude(rel_path.rsplit("/", 1)[-1])
         or should_exclude_rel_path(rel_path)
         or bool(pair_filter and pair_filter.excludes_path(rel_path))
     )
+
+
+@functools.lru_cache(maxsize=64)
+def name_regex(patterns: tuple[str, ...]) -> re.Pattern:
+    """One regex for a list of fnmatch patterns (case-sensitive); matches nothing when empty."""
+
+    return re.compile("|".join(f"(?:{fnmatch.translate(pattern)})" for pattern in patterns) or "(?!)")
+
+
+@functools.lru_cache(maxsize=64)
+def path_regex(patterns: tuple[str, ...]) -> re.Pattern:
+    """name_regex for path patterns, where "**/x" also matches "x" at the top."""
+
+    expanded = [variant for pattern in patterns for variant in {pattern, pattern[3:] if pattern.startswith("**/") else pattern}]
+    return name_regex(tuple(sorted(expanded)))
+
+
+def matches_any_pattern(rel_path: str, patterns: tuple[str, ...]) -> bool:
+    """rel_path_matches_pattern for several patterns at once, much faster on large trees."""
+
+    if not patterns:
+        return False
+    regex = path_regex(tuple(patterns))
+    normalized = rel_path.replace(os.sep, "/")
+    stripped = normalized.rstrip("/")
+    return bool(regex.match(normalized) or regex.match(stripped) or regex.match(stripped + "/"))
 
 
 def rel_path_matches_pattern(rel_path: str, pattern: str) -> bool:
@@ -643,10 +670,7 @@ def rel_path_matches_pattern(rel_path: str, pattern: str) -> bool:
 
 def should_exclude_rel_path(rel_path: str) -> bool:
     config = require_config()
-    return any(
-        rel_path_matches_pattern(rel_path, pattern)
-        for pattern in config.exclude_path_patterns
-    )
+    return matches_any_pattern(rel_path, tuple(config.exclude_path_patterns))
 
 
 def staged_exclusion_for_path(
@@ -2367,11 +2391,11 @@ def filter_excluded_state(
         return None
     filtered = dict(pair_state)
     folder_cache: dict[str, bool] = {}
+    paths = set().union(*(pair_state.get(name, {}) for name in STATE_PATH_FIELDS))
+    left_out = {path for path in paths if is_left_out(path, pair, folder_cache)}
     for name in STATE_PATH_FIELDS:
         values = pair_state.get(name, {})
-        filtered[name] = {
-            path: value for path, value in values.items() if not is_left_out(path, pair, folder_cache)
-        }
+        filtered[name] = {path: value for path, value in values.items() if path not in left_out}
     return filtered
 
 
@@ -3597,7 +3621,7 @@ def plan_pending_deletions(
     issues: list[str] = []
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for pair in require_config().pairs:
-        previous = filter_excluded_state(pair_states.get(pair.key))
+        previous = pair_states.get(pair.key)  # sync_pair leaves out excluded paths itself
         result = sync_pair(
             pair=pair,
             prev_pair_state=previous,
@@ -3888,7 +3912,7 @@ def refresh_and_save_pairs(
     conflicts = load_conflicts()
     for pair_name, paths in affected_by_pair.items():
         pair = get_pair_by_name(pair_name)
-        previous = filter_excluded_state(pair_states.get(pair_name, {})) or {}
+        previous = filter_excluded_state(pair_states.get(pair_name, {}), pair) or {}
         refreshed = {**previous, **{field: dict(previous.get(field, {})) for field in STATE_PATH_FIELDS}}
         update_state_for_paths(pair, refreshed, paths)
         protected = mismatched_paths_in_state(refreshed) | paths_from_conflicts(
@@ -4157,7 +4181,8 @@ def review_pending_deletions_interactive(verbose: bool = False) -> int:
                 timeout=300,
             )
             return 2
-        if not pending:
+        groups = group_pending_deletions(pending)  # without pairs removed in Settings
+        if not groups:
             _osascript_with_tempfile(
                 "There are no pending deletions.",
                 title="Deletion Review",
@@ -4167,7 +4192,6 @@ def review_pending_deletions_interactive(verbose: bool = False) -> int:
             )
             return 0
 
-        groups = group_pending_deletions(pending)
         selected_groups = choose_deletion_groups_dialog(groups)
         if not selected_groups:
             print("Deletion review cancelled. Nothing was deleted.")
@@ -4236,7 +4260,7 @@ def show_status() -> bool:
     pair_states = state.get("pairs", {})
     recorded_differences = 0
     for pair in config.pairs:
-        pair_state = filter_excluded_state(pair_states.get(pair.key, {})) or {}
+        pair_state = filter_excluded_state(pair_states.get(pair.key, {}), pair) or {}
         local = pair_state.get("local", {})
         onedrive = pair_state.get("onedrive", {})
         differences = sum(

@@ -316,7 +316,7 @@ struct AIAssistant {
     }
 
     static func parseDecision(_ answer: String) -> AIDecision {
-        guard let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"),
+        guard let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
               let data = String(answer[start...end]).data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return AIDecision(keep: "ask", reason: "The AI gave no clear answer.", changes: answer)

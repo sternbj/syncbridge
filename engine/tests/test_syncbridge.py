@@ -3075,6 +3075,18 @@ class RuleSuggestionTests(OptionTestBase):
 
         self.assertTrue((self.cloud / "Tool/logs/pending.txt").exists())
 
+    def test_the_deletion_review_of_only_a_removed_pair_says_nothing_is_pending(self):
+        self.plan_a_deletion_in_tool_logs()
+        self.add_other_pair()
+        sync.CONFIG.pairs = [sync.CONFIG.pairs[1]]  # "Test" was removed in Settings
+
+        with mock.patch.object(sync, "choose_deletion_groups_dialog") as choose, \
+                mock.patch.object(sync, "_osascript_with_tempfile", return_value="") as dialog:
+            self.assertEqual(sync.review_pending_deletions_interactive(), 0)
+
+        choose.assert_not_called()
+        self.assertIn("no pending deletions", dialog.call_args.args[0])
+
     def test_a_deletion_planned_for_other_folders_deletes_nothing(self):
         pending = self.plan_a_deletion_in_tool_logs()
         moved = self.root / "moved-cloud"
@@ -3168,6 +3180,19 @@ class RuleSuggestionTests(OptionTestBase):
             [{"pair": "Test", "file": "Projects/App/a.txt", "keep": "local", "expected": seen}]
         )
         self.assertEqual(result["done"], ["Projects/App/a.txt"])
+
+    def test_matching_many_patterns_at_once_gives_the_same_answers(self):
+        patterns = ("**/.git/**", "Tool/logs", "Tool/logs/**", "*.tmp", "Docs/[ab]*.md", "**/node_modules",
+                    "Pro?ects/App/**", "", "Weird (1)/**")
+        paths = ["Tool/logs", "Tool/logs/", "Tool/logs/a.txt", "x/.git/config", ".git/HEAD", "a.tmp", "b/a.tmp",
+                 "Docs/a1.md", "Docs/c1.md", "node_modules", "x/node_modules/", "Projects/App/s/x.txt",
+                 "Weird (1)/f", "Weird 1/f", "plain.txt"]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    sync.matches_any_pattern(path, patterns),
+                    any(sync.rel_path_matches_pattern(path, pattern) for pattern in patterns),
+                )
 
     def test_a_number_json_cannot_hold_is_an_unknown_comparison(self):
         (self.local / "data.json").write_text('{"value": 1e999999999999999999999999999999999999}')
