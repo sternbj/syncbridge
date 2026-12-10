@@ -86,4 +86,15 @@ import Testing
         draft.takeOverUnedited(from: ["sync_interval_minutes": 15])
         #expect(draft.syncIntervalMinutes == 15)
     }
+
+    @Test func aRuleForTheSameFolderButOtherFoldersOfThePairIsANewRule() throws {
+        let old: [[String: Any]] = [ // learned while the pair had other folders, inactive now
+            ["pattern": "Projects/**", "rule": "keep_local", "pair": "Arbeit", "roots": ["/Old", "/B"]],
+        ]
+        var open = ConfigDraft(raw: ["pairs": [Self.pair], "folder_rules": old])
+
+        open.adopt(try Self.suggestion(kind: "folder_rule", pattern: "Projects/**", rule: "keep_local"))
+
+        #expect(open.folderRules.map(\.roots) == [["/Old", "/B"], ["/A", "/B"]])
+    }
 }

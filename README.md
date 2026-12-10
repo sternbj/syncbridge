@@ -33,8 +33,8 @@ deletions, and stops to ask whenever something could lose data.
   copy of the other (not MP3: a shortened song can look the same), or the newer
   version has the same content or only adds to the older one. Same content means: an Office
   file saved again where only its save details (author, revision, dates, statistics) differ;
-  title, subject and custom properties count; a text file (not CSV) with other line endings, BOM or accent
-  storage (trailing spaces and blank lines count); JSON with the same data in another
+  title, subject and custom properties count; a text file (not CSV) with other line endings or
+  BOM (trailing spaces, blank lines and the way accents are stored count); JSON with the same data in another
   layout. Only adding means: plain text (`.txt`, `.md`, `.log`) with lines inserted
   and none changed or removed. Everything else stays open, also name conflicts, deletions,
   same-second saves and dates in the future (a wrong clock), which never count as newer.
@@ -61,6 +61,9 @@ deletions, and stops to ask whenever something could lose data.
 - **No conflicts from files saved during a sync**: when a file is saved again while a sync
   is still running, the next sync simply copies the newer save instead of reporting a
   conflict. A file changed on the other side right after the copy still is a conflict.
+- **Pointing a pair at other folders is safe**: the next sync starts like a first sync, so
+  files missing in the new folders never look deleted, and pending deletions planned for the
+  old folders are refused. Nothing is deleted or restored through a linked folder.
 - **Optional AI help, only when you ask**: explains what each side changed and which version
   it would keep, and proposes merges for text files. It never resolves a conflict by itself; a
   merge is only applied after you review and approve it, and both old versions are kept. If a

@@ -200,11 +200,14 @@ final class AppModel: ObservableObject {
         var arguments = ["--auto-delete"]
         if let pairs { arguments += ["--pairs"] + pairs }
         do {
-            let (_, output) = overrides.isEmpty
+            let (code, output) = overrides.isEmpty
                 ? try await engine.run(arguments)
                 : try await engine.withJSONFile(overrides) { path in
                     try await engine.run(arguments + ["--overrides", path])
                 }
+            if code == 1, String(decoding: output, as: UTF8.self).contains("already running") {
+                message = "Another sync was running, so this sync didn't start. It runs at the next scheduled time."
+            }
             Engine.notifications(in: output).forEach(post)
             StarPrompt.syncSucceeded()
         } catch {

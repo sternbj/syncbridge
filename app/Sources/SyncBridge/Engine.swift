@@ -137,6 +137,8 @@ struct DeletionItem: Codable, Hashable {
     let pair: String
     let action: String
     let file: String
+    /// The pair's folders the deletion was planned for; sent back so a newer plan doesn't count.
+    let roots: [String]?
 }
 
 struct DeletionGroup: Decodable, Identifiable, Hashable {

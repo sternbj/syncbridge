@@ -109,7 +109,7 @@ struct ConfigDraft {
         var roots: [String] = []
 
         func sameRule(as other: FolderRule) -> Bool {
-            pattern == other.pattern && rule == other.rule && pair == other.pair
+            pattern == other.pattern && rule == other.rule && pair == other.pair && roots == other.roots
         }
 
         static let choices: [(rule: String, label: String)] = [

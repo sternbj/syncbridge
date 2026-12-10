@@ -589,7 +589,10 @@ def should_exclude(name: str) -> bool:
 
 def should_exclude_directory(name: str) -> bool:
     config = require_config()
-    return bool(name_regex(tuple(sorted(config.exclude_dirs))).match(name))
+    try:
+        return bool(name_regex(tuple(sorted(config.exclude_dirs))).match(name))
+    except re.error:
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in config.exclude_dirs)
 
 
 def is_excluded_dir(rel_dir: str, pair_filter: PairFilter | None = None) -> bool:
@@ -649,7 +652,10 @@ def matches_any_pattern(rel_path: str, patterns: tuple[str, ...]) -> bool:
 
     if not patterns:
         return False
-    regex = path_regex(tuple(patterns))
+    try:
+        regex = path_regex(tuple(patterns))
+    except re.error:  # a broken pattern: read them one by one, like before, up to the first match
+        return any(rel_path_matches_pattern(rel_path, pattern) for pattern in patterns)
     normalized = rel_path.replace(os.sep, "/")
     stripped = normalized.rstrip("/")
     return bool(regex.match(normalized) or regex.match(stripped) or regex.match(stripped + "/"))
@@ -939,7 +945,10 @@ def copy_with_checksum(src: Path, dst: Path) -> str:
     """Copy content and metadata like shutil.copy2, and return the checksum of what was written."""
 
     h = hashlib.md5()
-    with open(src, "rb") as reader, open(dst, "wb") as writer:
+    if os.path.lexists(dst):  # a leftover, maybe a link: never write through it
+        os.unlink(dst)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with open(src, "rb") as reader, os.fdopen(os.open(dst, flags, 0o600), "wb") as writer:
         for chunk in iter(lambda: reader.read(1024 * 1024), b""):
             h.update(chunk)
             writer.write(chunk)
@@ -1569,13 +1578,14 @@ def office_info(path: Path, content: bool = True) -> dict | None:
 
 
 def text_lines(path: Path, strict: bool = False) -> list[str] | None:
-    """Lines of a text file. Line endings, a BOM and the way accents are stored never count;
-    unless strict, neither do trailing spaces, blank lines and unreadable characters.
-    Strict reading gives None for a file that is not valid UTF-8."""
+    """Lines of a text file. Line endings and a BOM never count; unless strict, neither do
+    trailing spaces, blank lines and unreadable characters. The way accents are stored counts:
+    in code the two forms are different strings. Strict reading gives None for a file that is
+    not valid UTF-8."""
 
     try:
         data = path.read_bytes()
-        text = unicodedata.normalize("NFC", data.decode("utf-8-sig", errors="strict" if strict else "replace"))
+        text = data.decode("utf-8-sig", errors="strict" if strict else "replace")
     except (OSError, UnicodeDecodeError):
         return None
     if not strict:
@@ -1737,7 +1747,7 @@ def same_known(read, paths: dict[str, Path]) -> bool:
 def same_content(paths: dict[str, Path]) -> bool:
     """True when both versions hold the same content: an Office file saved again (only its
     save details differ), JSON with the same data in another layout, or another text file
-    with other line endings, BOM or accent storage."""
+    with other line endings or BOM."""
 
     suffix = paths["local"].suffix.lower()
     if suffix in OFFICE_TEXT_PARTS:
@@ -1875,24 +1885,30 @@ def analyze_conflict(pair: SyncPair, rel_path: str) -> dict:
     )
 
 
-def conflict_text(path: Path, max_chars: int) -> tuple[str | None, bool]:
-    """Readable text of one version for AI help, shortened to max_chars."""
+def conflict_text(path: Path, max_chars: int) -> tuple[str | None, bool, str | None]:
+    """Readable text of one version for AI help, shortened to max_chars, and the checksum of
+    the whole file that text was read from (None when it is missing or changed while read)."""
 
     if not path.exists():
-        return None, False
+        return None, False, None
+    checksum = checksum_or_none(path)
     if path.suffix.lower() in OFFICE_TEXT_PARTS:
         paragraphs = document_paragraphs(path)
         text = "\n".join(paragraphs) if paragraphs is not None else None
+        if checksum_or_none(path) != checksum:  # saved while it was read
+            checksum = None
     elif is_text_file(path.name):
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            data = path.read_bytes()
         except OSError:
-            text = None
+            data = None
+        text = data.decode("utf-8", errors="replace") if data is not None else None
+        checksum = hashlib.md5(data).hexdigest() if data is not None else None
     else:
         text = None
     if text is None or len(text) <= max_chars:
-        return text, False
-    return text[:max_chars] + "\n[… shortened]", True
+        return text, False, checksum
+    return text[:max_chars] + "\n[… shortened]", True, checksum
 
 
 def checksum_or_none(path: Path) -> str | None:
@@ -1904,8 +1920,8 @@ def checksum_or_none(path: Path) -> str | None:
 
 def conflict_texts_payload(pair_name: str, rel_path: str, max_chars: int = 20000) -> dict:
     pair = get_pair_by_name(pair_name)
-    local_text, local_cut = conflict_text(pair.local_dir / rel_path, max_chars)
-    onedrive_text, onedrive_cut = conflict_text(pair.onedrive_dir / rel_path, max_chars)
+    local_text, local_cut, local_checksum = conflict_text(pair.local_dir / rel_path, max_chars)
+    onedrive_text, onedrive_cut, onedrive_checksum = conflict_text(pair.onedrive_dir / rel_path, max_chars)
     return {
         "pair": pair_name,
         "file": rel_path,
@@ -1913,8 +1929,8 @@ def conflict_texts_payload(pair_name: str, rel_path: str, max_chars: int = 20000
         "onedrive_text": onedrive_text,
         "truncated": local_cut or onedrive_cut,
         # The whole files: an answer about cut texts must not survive an edit after the cut.
-        "local_checksum": checksum_or_none(pair.local_dir / rel_path),
-        "onedrive_checksum": checksum_or_none(pair.onedrive_dir / rel_path),
+        "local_checksum": local_checksum,
+        "onedrive_checksum": onedrive_checksum,
         "mergeable": is_text_file(rel_path) and local_text is not None and onedrive_text is not None,
         "analysis": analyze_conflict(pair, rel_path),
         "names": side_names(pair),
@@ -2338,7 +2354,7 @@ def scan_pair(
 ) -> tuple[dict, set[str], set[str]]:
     """Scan both sides; return (state, unreadable paths, filtered-out paths)."""
 
-    state: dict = {"timestamp": datetime.now().isoformat()}
+    state: dict = {"timestamp": datetime.now().isoformat(), "roots": list(planned_roots(pair))}
     unreadable: set[str] = set()
     filtered: set[str] = set()
     for side, base in (("local", pair.local_dir), ("onedrive", pair.onedrive_dir)):
@@ -2581,10 +2597,12 @@ def run_copy_actions(
     verbose: bool = False,
     dry_run: bool = False,
     written: dict[str, str] | None = None,
+    replaced: set[str] | None = None,
 ) -> tuple[list[str], list[str], set[str]]:
     """Run copy actions; return (to OneDrive, to local, failed paths).
 
-    written, if given, gets {path: checksum of the content written}.
+    written, if given, gets {path: checksum of the content written}; replaced gets the paths
+    whose target existed right before its copy (a choice between two versions, not a restore).
     """
 
     to_onedrive: list[str] = []
@@ -2597,6 +2615,9 @@ def run_copy_actions(
             if written is not None:
                 written[rel_path] = checksum
 
+        target = "onedrive" if action == "copy_local_to_onedrive" else "local"
+        if replaced is not None and (side_dir(pair, target) / rel_path).exists():
+            replaced.add(rel_path)
         if copy_for_action(pair, action, rel_path, verbose, dry_run, on_written=record):
             done.append(rel_path)
         else:
@@ -2870,6 +2891,11 @@ def sync_pair(
     """
 
     log_msg(f"Pair [{pair.name}] start", verbose)
+    if prev_pair_state and prev_pair_state.get("roots", list(planned_roots(pair))) != list(planned_roots(pair)):
+        # The pair points at other folders: the old baseline says nothing about them, and
+        # files missing there must not look deleted. Start like a first sync.
+        log_msg(f"  Folders of [{pair.name}] changed; starting like a first sync", verbose)
+        prev_pair_state = None
     prev_pair_state = filter_excluded_state(prev_pair_state, pair)
     directions = effective_directions(pair)
     if prev_pair_state is None and pair.variant != "two-way":
@@ -2940,14 +2966,14 @@ def sync_pair(
         resolved_actions, conflicts = resolve_conflicts_for_run(
             pair, conflicts, interactive, verbose, dry_run, decided
         )
-        decided = still_choices(pair, decided)
+        replaced: set[str] = set()
         resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
-            pair, resolved_actions, verbose, dry_run, written=written
+            pair, resolved_actions, verbose, dry_run, written=written, replaced=replaced
         )
         to_onedrive_files += resolved_onedrive
         to_local_files += resolved_local
         failed_paths = sorted(copy_failed | resolved_failed)
-        record_copied_decisions(decided, written)
+        record_copied_decisions(decided, written, replaced)
         folder_results = sync_folders(pair, None, scan_state, directions, verbose, dry_run)
 
         next_state: dict = {}
@@ -3076,12 +3102,12 @@ def sync_pair(
             failed_paths.update({source_path, destination_path})
 
     written: dict[str, str] = {}
-    decided = still_choices(pair, decided)
+    replaced: set[str] = set()
     to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-        pair, copy_actions, verbose, dry_run, written=written
+        pair, copy_actions, verbose, dry_run, written=written, replaced=replaced
     )
     failed_paths |= copy_failed
-    record_copied_decisions(decided, written)
+    record_copied_decisions(decided, written, replaced)
 
     deleted_onedrive_files: list[str] = []
     deleted_local_files: list[str] = []
@@ -3601,7 +3627,7 @@ def save_pending_deletions_from_results(
                     expected_signature=pair_state.get(
                         f"{state_side}_signatures", {}
                     ).get(rel_path),
-                    roots=tuple(pair_roots(result["pair"])),
+                    roots=planned_roots(result["pair"]),
                 )
             )
     save_pending_deletion_snapshot(pending)
@@ -3648,7 +3674,7 @@ def plan_pending_deletions(
                     file=rel_path,
                     expected_hash=previous.get(state_side, {}).get(rel_path),
                     expected_signature=previous.get(signature_side, {}).get(rel_path),
-                    roots=tuple(pair_roots(pair)),
+                    roots=planned_roots(pair),
                 )
             )
 
@@ -3957,6 +3983,10 @@ def restore_pending_deletions(
     affected_by_pair: dict[str, set[str]] = {}
     for item in approved:
         source_base, destination_base = pending_deletion_bases(item)
+        if goes_through_a_link(destination_base, item.file) or goes_through_a_link(source_base, item.file):
+            log_msg(f"  Restore skipped, a linked folder is on the way [{item.pair}] {item.file}", verbose)
+            failed.append(item)
+            continue
         if (destination_base / item.file).exists() or not (source_base / item.file).exists():
             log_msg(f"  Restore skipped, plan changed [{item.pair}] {item.file}", verbose)
             failed.append(item)
@@ -3975,10 +4005,17 @@ def restore_pending_deletions(
     return restored, failed
 
 
+def planned_roots(pair: SyncPair) -> tuple[str, ...]:
+    """The pair's two folders as they really are (links followed): a plan or a baseline is only
+    valid for these, also when a folder was replaced by a link elsewhere."""
+
+    return tuple(str(Path(folder).resolve()) for folder in (pair.local_dir, pair.onedrive_dir))
+
+
 def check_planned_folders(item: PendingDeletion, pair: SyncPair) -> None:
     """Refuse a planned deletion or restore once the pair points at other folders."""
 
-    if list(item.roots) != pair_roots(pair):
+    if tuple(item.roots) != planned_roots(pair):
         raise RuntimeError(
             f"The folders of [{item.pair}] changed since the deletion was planned. Nothing was changed; "
             "sync again and review it again."
@@ -4201,19 +4238,19 @@ def review_pending_deletions_interactive(verbose: bool = False) -> int:
             item for group in selected_groups for item in group.items
         ]
         action = choose_review_action(selected_groups)
-        if action == "restore":
-            restored, failed = restore_pending_deletions(selected_items, verbose=verbose)
-            show_deletion_review_result(restored, failed, [], review_file, verb="Restored")
-            print(f"Restore complete: {len(restored)} restored, {len(failed)} failed.")
-            return 0 if not failed else 2
-        if action != "delete" or not confirm_selected_deletions(
-            selected_groups, review_file
+        if action not in ("restore", "delete") or (
+            action == "delete" and not confirm_selected_deletions(selected_groups, review_file)
         ):
             print("Deletion review cancelled. Nothing was changed.")
             return 0
 
-        reload_config()  # exclusions may have been saved while the dialogs were open
+        reload_config()  # settings may have been saved while the dialogs were open
         try:
+            if action == "restore":
+                restored, failed = restore_pending_deletions(selected_items, verbose=verbose)
+                show_deletion_review_result(restored, failed, [], review_file, verb="Restored")
+                print(f"Restore complete: {len(restored)} restored, {len(failed)} failed.")
+                return 0 if not failed else 2
             deleted, failed, activated = apply_approved_deletions(
                 selected_items,
                 confirmed=True,
@@ -4504,17 +4541,11 @@ def record_decisions(entries: list[dict]) -> None:
     atomic_write_json(decisions_file(), {"decisions": history})
 
 
-def still_choices(pair: SyncPair, decided: list[dict]) -> list[dict]:
-    """The dialog answers whose two versions still exist right before the copy; a side deleted
-    while later questions were open turns the copy into a restore, not a choice."""
+def record_copied_decisions(decided: list[dict], written: dict[str, str], replaced: set[str]) -> None:
+    """Record the dialog answers whose copy was written (a dry run writes nothing) over the other
+    version; a side deleted meanwhile turned the copy into a restore, not a choice."""
 
-    return [entry for entry in decided if has_both_versions(pair, entry)]
-
-
-def record_copied_decisions(decided: list[dict], written: dict[str, str]) -> None:
-    """Record the dialog answers whose copy was written (a dry run writes nothing)."""
-
-    record_decisions_safely([entry for entry in decided if entry["file"] in written])
+    record_decisions_safely([entry for entry in decided if entry["file"] in written and entry["file"] in replaced])
 
 
 def record_decisions_safely(entries: list[dict]) -> None:
@@ -4975,7 +5006,7 @@ def deletions_payload() -> list[dict]:
             "recommended": group.recommended,
             "count": len(group.items),
             "items": [
-                {"pair": item.pair, "action": item.action, "file": item.file}
+                {"pair": item.pair, "action": item.action, "file": item.file, "roots": list(item.roots)}
                 for item in group.items
             ],
         }
@@ -4989,9 +5020,14 @@ def apply_deletion_selection(items: list[dict], action: str, *, confirmed: bool)
     if not confirmed:
         raise PermissionError("Explicit confirmation is required.")
     selected = [
-        PendingDeletion(pair=item["pair"], action=item["action"], file=item["file"])
+        PendingDeletion(pair=item["pair"], action=item["action"], file=item["file"],
+                        roots=tuple(item.get("roots") or ()))
         for item in items
     ]
+    # The selection was made for the plan shown then; a newer plan for other folders doesn't count.
+    snapshot = {item.identity: item for item in load_pending_deletion_snapshot() or []}
+    if any(not item.roots or snapshot.get(item.identity, item).roots != item.roots for item in selected):
+        raise RuntimeError("The pending deletion plan changed. Nothing was changed; review it again.")
     activated: list[StagedExclusion] = []
     if action == "delete":
         done, failed, activated = apply_approved_deletions(selected, confirmed=True)
