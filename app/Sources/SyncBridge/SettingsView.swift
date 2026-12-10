@@ -47,7 +47,14 @@ struct SettingsView: View {
         .frame(minWidth: 760, minHeight: 480)
         .task { await load() }
         .onChange(of: model.approvedRule) { approved in
-            if let approved, loaded { draft.adopt(approved.suggestion) }
+            if let approved, loaded {
+                draft.adopt(approved.suggestion)
+                Task {
+                    if let current = try? await model.engine.loadConfig() {
+                        draft.takeOverUnedited(from: current)
+                    }
+                }
+            }
         }
         .modifier(StarPromptModifier())
     }
@@ -264,17 +271,33 @@ struct SettingsView: View {
         model.isWorking = true
         defer { model.isWorking = false }
         do {
-            draft.takeOverUnedited(from: try await model.engine.loadConfig())
+            let current = try await model.engine.loadConfig()
+            guard draft.takeOverUnedited(from: current) else {
+                keepEdits(over: current)
+                return
+            }
             errors = try await model.engine.saveConfig(draft.payload)
             saved = errors.isEmpty
             if saved {
-                draft.markSaved()
+                draft.markSaved(from: try? await model.engine.loadConfig())
                 await model.refreshStatus()
                 model.scheduleSyncs()
+            } else if errors.contains(where: { $0.contains("Settings changed") }),
+                      let latest = try? await model.engine.loadConfig() {
+                keepEdits(over: latest)
             }
         } catch {
             errors = [error.localizedDescription]
         }
+    }
+
+    /// Settings changed elsewhere since they were loaded: keep the edits made here and let the
+    /// next Save put them over the other change (Revert loads the latest settings instead).
+    private func keepEdits(over latest: [String: Any]) {
+        draft.keepEditsOnNewerBase(latest)
+        saved = false
+        errors = ["Settings were changed elsewhere. Your edits are kept: Save again to save them "
+                  + "over that change, or Revert to load the latest settings."]
     }
 }
 

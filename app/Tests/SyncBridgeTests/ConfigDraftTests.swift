@@ -87,6 +87,22 @@ import Testing
         #expect(draft.syncIntervalMinutes == 15)
     }
 
+    @Test func editsSurviveWhenSettingsChangedElsewhere() {
+        var draft = ConfigDraft(raw: ["pairs": [Self.pair], "exclude_dirs": ["node_modules"], "_config_version": "v1"])
+        draft.excludeDirs = "node_modules\nbuild" // edited here, not saved yet
+        let elsewhere: [String: Any] = ["pairs": [Self.pair], "exclude_dirs": ["node_modules", ".cache"],
+                                        "_config_version": "v2"]
+
+        let firstSave = draft.takeOverUnedited(from: elsewhere)
+        #expect(!firstSave)
+        draft.keepEditsOnNewerBase(elsewhere)
+
+        #expect(draft.excludeDirs == "node_modules\nbuild")
+        let secondSave = draft.takeOverUnedited(from: elsewhere) // a second Save goes through
+        #expect(secondSave)
+        #expect(draft.payload["_config_version"] as? String == "v2")
+    }
+
     @Test func aRuleForTheSameFolderButOtherFoldersOfThePairIsANewRule() throws {
         let old: [[String: Any]] = [ // learned while the pair had other folders, inactive now
             ["pattern": "Projects/**", "rule": "keep_local", "pair": "Arbeit", "roots": ["/Old", "/B"]],

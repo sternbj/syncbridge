@@ -52,6 +52,9 @@ struct MenuContent: View {
         if let result = model.status?.lastResult, !result.isEmpty {
             Text(result)
         }
+        if let error = model.message, !error.isEmpty {
+            Text("Error: \(error)")
+        }
         Divider()
         Button("Sync Now") { Task { await model.syncNow() } }
             .disabled(model.isSyncing)

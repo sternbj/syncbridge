@@ -73,6 +73,10 @@ struct PreviewView: View {
             }
             .padding(10)
             Divider()
+            if let error = model.preview?.error, !error.isEmpty {
+                Text(error)
+                    .font(.caption).foregroundStyle(.red).padding(6)
+            }
             if let skipped = model.preview?.skippedPairs, !skipped.isEmpty {
                 Text("Not compared: " + skipped.map { "\($0.pair) (\($0.reason ?? "error"))" }.joined(separator: "; "))
                     .font(.caption).foregroundStyle(.orange).padding(6)
@@ -146,11 +150,33 @@ struct PreviewView: View {
         await model.loadPreview()
     }
 
-    private func synchronize() async {
-        let chosen = overrides.compactMap { id, action -> PreviewOverride? in
-            let parts = id.split(separator: "|", maxSplits: 1).map(String.init)
-            return parts.count == 2 ? PreviewOverride(pair: parts[0], file: parts[1], action: action) : nil
+    /// Binds each chosen preview override to the pair roots and file versions that Compare showed.
+    static func makeOverrides(from preview: PreviewPayload?, choices: [String: String]) -> [PreviewOverride] {
+        var contextByID: [String: (roots: [String]?, expected: SeenVersions?)] = [:]
+        if let preview {
+            for item in preview.actions {
+                contextByID["\(item.pair)|\(item.file)"] = (item.roots, item.expected)
+            }
+            for item in preview.conflicts {
+                contextByID["\(item.pair)|\(item.file)"] = (item.roots, item.expected)
+            }
         }
+        return choices.compactMap { id, action -> PreviewOverride? in
+            let parts = id.split(separator: "|", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return nil }
+            let context = contextByID[id]
+            return PreviewOverride(
+                pair: parts[0],
+                file: parts[1],
+                action: action,
+                roots: context?.roots,
+                expected: context?.expected
+            )
+        }
+    }
+
+    private func synchronize() async {
+        let chosen = Self.makeOverrides(from: model.preview, choices: overrides)
         await model.syncNow(overrides: chosen)
         await compare()
     }

@@ -1,18 +1,32 @@
 import SwiftUI
 
+/// Per-conflict choices, approved merges and AI results collected in the Conflicts window.
+struct ConflictReviewState {
+    var decisions: [Conflict.ID: String] = [:]
+    var mergedTexts: [Conflict.ID: (text: String, seen: SeenVersions)] = [:]
+    /// The versions an AI answer or merge taken over was made for (none for choices made by hand).
+    var seen: [Conflict.ID: SeenVersions] = [:]
+    var aiAnswers: [Conflict.ID: String] = [:]
+    /// AI answers with the conflict as it was when asked; shown only while it is unchanged.
+    var aiViews: [Conflict.ID: (asked: Conflict, texts: ConflictTexts, decision: AIDecision)] = [:]
+
+    /// Drops choices, merges, checksums and AI results for conflicts that are no longer open.
+    mutating func prune(keeping open: Set<Conflict.ID>) {
+        decisions = decisions.filter { open.contains($0.key) }
+        seen = seen.filter { open.contains($0.key) }
+        mergedTexts = mergedTexts.filter { open.contains($0.key) }
+        aiAnswers = aiAnswers.filter { open.contains($0.key) }
+        aiViews = aiViews.filter { open.contains($0.key) }
+    }
+}
+
 /// Lists open conflicts. Decisions are collected first (one by one or for all
 /// at once) and then applied in a single engine call.
 struct ConflictsView: View {
     @EnvironmentObject var model: AppModel
     @State private var selection: Conflict.ID?
-    @State private var decisions: [Conflict.ID: String] = [:]
+    @State private var review = ConflictReviewState()
     @State private var result: String?
-    @State private var mergedTexts: [Conflict.ID: (text: String, seen: SeenVersions)] = [:]
-    /// The versions an AI answer or merge taken over was made for (none for choices made by hand).
-    @State private var seen: [Conflict.ID: SeenVersions] = [:]
-    @State private var aiAnswers: [Conflict.ID: String] = [:]
-    /// AI answers with the conflict as it was when asked; shown only while it is unchanged.
-    @State private var aiViews: [Conflict.ID: (asked: Conflict, texts: ConflictTexts, decision: AIDecision)] = [:]
     @State private var aiBusy: Conflict.ID?
     @State private var proposal: MergeProposal?
     @AppStorage(AppModel.realtimeKey) private var realtime = false
@@ -41,7 +55,7 @@ struct ConflictsView: View {
         }
         .sheet(item: $proposal) { proposal in
             MergeReviewView(proposal: proposal) { text in
-                mergedTexts[proposal.id] = (text, proposal.seen)
+                review.mergedTexts[proposal.id] = (text, proposal.seen)
                 choose(proposal.id, "merged", seen: proposal.seen)
                 self.proposal = nil
             } onCancel: {
@@ -86,8 +100,8 @@ struct ConflictsView: View {
                     .help("Where a file was deleted on one side and edited on the other, deletes it on the other side too. The removed file is kept as set under Deletions & Versions.")
                 Button("Keep Local") { decideAll { $0.local != nil ? "local" : nil } }
                 Button("Keep Cloud or Drive") { decideAll { $0.onedrive != nil ? "onedrive" : nil } }
-                Button("Clear") { decisions.removeAll(); seen.removeAll() }
-                    .disabled(decisions.isEmpty)
+                Button("Clear") { review.decisions.removeAll(); review.seen.removeAll() }
+                    .disabled(review.decisions.isEmpty)
             }
             .fixedSize()
         }
@@ -116,7 +130,7 @@ struct ConflictsView: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                 }
                 Spacer()
-                if let keep = decisions[conflict.id] {
+                if let keep = review.decisions[conflict.id] {
                     Text(conflict.keepBadge(keep))
                         .font(.caption.bold())
                         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -149,7 +163,7 @@ struct ConflictsView: View {
                         Button(conflict.keepTitle("local")) { decide(conflict, "local") }
                             .disabled(conflict.local == nil && conflict.onedrive == nil)
                         Button(conflict.keepTitle("onedrive")) { decide(conflict, "onedrive") }
-                        if let merge = mergedTexts[conflict.id] {
+                        if let merge = review.mergedTexts[conflict.id] {
                             Button(conflict.keepTitle("merged")) { decide(conflict, "merged", seen: merge.seen) }
                         }
                         Button("Skip") { choose(conflict.id, nil); selectNext(after: conflict) }
@@ -236,7 +250,7 @@ struct ConflictsView: View {
                 Text("Word, Excel and PowerPoint files can't be merged automatically. Ask what each side changed, keep one version, then copy the other side's changes over by hand.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let answer = aiViews[conflict.id], answer.asked == conflict {
+            if let answer = review.aiViews[conflict.id], answer.asked == conflict {
                 let view = answer.decision
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -257,7 +271,7 @@ struct ConflictsView: View {
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
             }
-            if let answer = aiAnswers[conflict.id] {
+            if let answer = review.aiAnswers[conflict.id] {
                 Text(answer)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -270,20 +284,20 @@ struct ConflictsView: View {
     private func explain(_ conflict: Conflict) async {
         aiBusy = conflict.id
         defer { aiBusy = nil }
-        aiAnswers[conflict.id] = nil
+        review.aiAnswers[conflict.id] = nil
         do {
             let (texts, decision) = try await model.explain(conflict)
-            aiViews[conflict.id] = (conflict, texts, decision)
+            review.aiViews[conflict.id] = (conflict, texts, decision)
         } catch {
-            aiAnswers[conflict.id] = "AI help failed: \(error.localizedDescription)"
+            review.aiAnswers[conflict.id] = "AI help failed: \(error.localizedDescription)"
         }
     }
 
     /// Takes over the AI's choice only if both versions still read as the AI saw them.
     private func use(_ answer: (asked: Conflict, texts: ConflictTexts, decision: AIDecision), for conflict: Conflict) async {
         guard await model.isUnchanged(conflict, since: answer.texts) else {
-            aiViews[conflict.id] = nil
-            aiAnswers[conflict.id] = "The file changed since the AI read it. Ask again."
+            review.aiViews[conflict.id] = nil
+            review.aiAnswers[conflict.id] = "The file changed since the AI read it. Ask again."
             return
         }
         decide(conflict, answer.decision.keep, seen: SeenVersions(answer.texts))
@@ -294,15 +308,15 @@ struct ConflictsView: View {
         defer { aiBusy = nil }
         do {
             let texts = try await model.loadConflictTexts(conflict)
-            if texts.truncated {
-                aiAnswers[conflict.id] = "This file is too long to merge safely with AI. Keep one version instead."
+            if let reason = AppModel.mergeBlockReason(texts) {
+                review.aiAnswers[conflict.id] = reason
                 return
             }
             let merged = try await AIAssistant().merge(texts)
             proposal = MergeProposal(id: conflict.id, file: conflict.file, sides: texts.sides, seen: SeenVersions(texts),
                                      local: texts.localText ?? "", onedrive: texts.onedriveText ?? "", merged: merged)
         } catch {
-            aiAnswers[conflict.id] = "AI merge failed: \(error.localizedDescription)"
+            review.aiAnswers[conflict.id] = "AI merge failed: \(error.localizedDescription)"
         }
     }
 
@@ -324,8 +338,8 @@ struct ConflictsView: View {
     /// Sets the decision for a conflict; `seen` only for an AI answer or merge, so a choice made
     /// by hand afterwards is never tied to the versions the AI saw.
     private func choose(_ id: Conflict.ID, _ keep: String?, seen versions: SeenVersions? = nil) {
-        decisions[id] = keep
-        seen[id] = keep == nil ? nil : versions
+        review.decisions[id] = keep
+        review.seen[id] = keep == nil ? nil : versions
     }
 
     private func decide(_ conflict: Conflict, _ keep: String, seen versions: SeenVersions? = nil) {
@@ -349,23 +363,23 @@ struct ConflictsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
             if model.isWorking { ProgressView().controlSize(.small) }
-            Button("Apply \(decisions.count) Decision(s)") {
+            Button("Apply \(review.decisions.count) Decision(s)") {
                 let batch = model.conflicts.compactMap { conflict in
-                    decisions[conflict.id].map { keep in
+                    review.decisions[conflict.id].map { keep in
                         ConflictDecision(pair: conflict.pair, file: conflict.file, keep: keep,
-                                         mergedText: keep == "merged" ? mergedTexts[conflict.id]?.text : nil,
-                                         expected: seen[conflict.id])
+                                         mergedText: keep == "merged" ? review.mergedTexts[conflict.id]?.text : nil,
+                                         expected: review.seen[conflict.id])
                     }
                 }
                 Task {
                     result = await model.resolve(batch)
                     await model.loadRuleSuggestions()
-                    // Keep the decisions for conflicts that are still open (e.g. after an error).
-                    decisions = decisions.filter { id, _ in model.conflicts.contains { $0.id == id } }
+                    // Keep state only for conflicts that are still open (e.g. after an error).
+                    review.prune(keeping: Set(model.conflicts.map(\.id)))
                 }
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(decisions.isEmpty || model.isWorking)
+            .disabled(review.decisions.isEmpty || model.isWorking)
         }
         .padding(10)
     }

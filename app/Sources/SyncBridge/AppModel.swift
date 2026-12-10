@@ -2,6 +2,50 @@ import AppKit
 import Foundation
 import UserNotifications
 
+/// Which action produced an active error, so one action succeeding never hides another's error.
+enum ErrorSource: Hashable {
+    case status
+    case sync
+    case interval
+    case preview
+    case conflicts
+    case ruleSuggestions
+    case deletions
+}
+
+/// Tracks active errors per action source and suppresses duplicate notifications while the same
+/// error repeats for that source until it recovers.
+struct ErrorMessageTracker {
+    private var active: [ErrorSource: String] = [:]
+    private var order: [ErrorSource] = []
+    private var lastNotified: [ErrorSource: String] = [:]
+
+    /// The most recently reported active error, or nil when all sources are healthy.
+    var current: String? {
+        order.last.flatMap { active[$0] }
+    }
+
+    /// Records a new error for `source`; returns the text to notify if it changed since the last
+    /// notice for that source.
+    mutating func record(_ raw: String, for source: ErrorSource) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        active[source] = trimmed
+        order.removeAll { $0 == source }
+        order.append(source)
+        guard lastNotified[source] != trimmed else { return nil }
+        lastNotified[source] = trimmed
+        return trimmed
+    }
+
+    /// Clears only `source`'s active error after it succeeds, so a future recurrence notifies again.
+    mutating func clear(for source: ErrorSource) {
+        active.removeValue(forKey: source)
+        order.removeAll { $0 == source }
+        lastNotified.removeValue(forKey: source)
+    }
+}
+
 /// Shared app state: engine status, open conflicts, pending deletions and the sync schedule.
 @MainActor
 final class AppModel: ObservableObject {
@@ -34,6 +78,20 @@ final class AppModel: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var mountObserver: NSObjectProtocol?
     private let notificationDelegate = NotificationDelegate()
+    private var errorTracker = ErrorMessageTracker()
+
+    /// Records an error for `source` and posts a notification once per distinct message until it recovers.
+    private func reportError(_ text: String, for source: ErrorSource) {
+        if let notifyText = errorTracker.record(text, for: source) {
+            post(EngineNotification(title: "SyncBridge", message: notifyText, open: nil))
+        }
+        message = errorTracker.current
+    }
+
+    private func clearError(for source: ErrorSource) {
+        errorTracker.clear(for: source)
+        message = errorTracker.current
+    }
 
     init() {
         UNUserNotificationCenter.current().delegate = notificationDelegate
@@ -105,9 +163,13 @@ final class AppModel: ObservableObject {
             var config = try await engine.loadConfig()
             config["sync_interval_minutes"] = minutes
             let errors = try await engine.saveConfig(config)
-            if !errors.isEmpty { message = errors.joined(separator: "\n") }
+            if errors.isEmpty {
+                clearError(for: .interval)
+            } else {
+                reportError(errors.joined(separator: "\n"), for: .interval)
+            }
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .interval)
         }
         await refreshStatus()
     }
@@ -182,10 +244,11 @@ final class AppModel: ObservableObject {
     func refreshStatus() async {
         do {
             status = try await engine.decode(EngineStatus.self, ["--status", "--json"])
+            clearError(for: .status)
             if status?.running == true && !isSyncing { isSyncing = true } else if status?.running == false { isSyncing = false }
             updateWatcher()
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .status)
         }
     }
 
@@ -205,6 +268,7 @@ final class AppModel: ObservableObject {
                 : try await engine.withJSONFile(overrides) { path in
                     try await engine.run(arguments + ["--overrides", path])
                 }
+            clearError(for: .sync)
             if code == 1, String(decoding: output, as: UTF8.self).contains("already running") {
                 post(EngineNotification(
                     title: "Sync didn't start",
@@ -215,7 +279,7 @@ final class AppModel: ObservableObject {
             Engine.notifications(in: output).forEach(post)
             StarPrompt.syncSucceeded()
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .sync)
         }
         await refreshStatus()
         if !conflicts.isEmpty { await loadConflicts() }
@@ -228,9 +292,13 @@ final class AppModel: ObservableObject {
         defer { isComparing = false }
         do {
             preview = try await engine.decode(PreviewPayload.self, ["--preview"])
-            if let error = preview?.error { message = error }
+            if let error = preview?.error {
+                reportError(error, for: .preview)
+            } else {
+                clearError(for: .preview)
+            }
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .preview)
         }
     }
 
@@ -294,8 +362,9 @@ final class AppModel: ObservableObject {
     func loadConflicts() async {
         do {
             conflicts = try await engine.decode([Conflict].self, ["--list-conflicts"])
+            clearError(for: .conflicts)
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .conflicts)
         }
     }
 
@@ -311,6 +380,17 @@ final class AppModel: ObservableObject {
     /// Explanation and deletions/name conflicts: there are two versions to compare only here.
     static func aiCanExplain(_ conflict: Conflict) -> Bool {
         conflict.local != nil && conflict.onedrive != nil && !conflict.isNameConflict
+    }
+
+    /// Returns a user-facing reason when AI merge cannot run safely on `texts`, or nil when allowed.
+    nonisolated static func mergeBlockReason(_ texts: ConflictTexts) -> String? {
+        if !texts.mergeable || texts.localChecksum == nil || texts.onedriveChecksum == nil {
+            return "This file can't be merged right now. Keep one version instead."
+        }
+        if texts.truncated {
+            return "This file is too long to merge safely with AI. Keep one version instead."
+        }
+        return nil
     }
 
     /// The AI's view of one conflict: what each side changed and which version it would keep,
@@ -332,8 +412,9 @@ final class AppModel: ObservableObject {
     func loadRuleSuggestions() async {
         do {
             ruleSuggestions = try await engine.ruleSuggestions()
+            clearError(for: .ruleSuggestions)
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .ruleSuggestions)
         }
     }
 
@@ -368,8 +449,9 @@ final class AppModel: ObservableObject {
     func loadDeletions() async {
         do {
             deletionGroups = try await engine.decode([DeletionGroup].self, ["--list-deletions"])
+            clearError(for: .deletions)
         } catch {
-            message = error.localizedDescription
+            reportError(error.localizedDescription, for: .deletions)
         }
     }
 

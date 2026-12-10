@@ -63,12 +63,18 @@ deletions, and stops to ask whenever something could lose data.
   is still running, the next sync simply copies the newer save instead of reporting a
   conflict. A file changed on the other side right after the copy still is a conflict.
 - **Pointing a pair at other folders is safe**: the next sync starts like a first sync (also
-  when a folder was replaced by another one at the same path), so files missing there never
-  look deleted, and pending deletions planned for the old folders are refused. Nothing is
-  deleted or restored through a linked folder.
-- **Files changed during a sync are left alone**: a copy only replaces a file that is still
-  as the sync read it; one changed meanwhile (e.g. while a conflict dialog is open) is looked
-  at again on the next sync.
+  when a local folder or mounted drive was replaced by another one at the same path), so files
+  missing there never look deleted, and pending deletions or preview choices from the old
+  folders are refused. If a folder or drive is swapped while a sync is running, that pair is
+  skipped and its previous baseline is kept. Cloud folders under `~/Library/CloudStorage` (and
+  network or non-APFS volumes without persistent inodes) are identified by path and volume
+  without an inode, so recreating a cloud folder at the same path is not detected automatically
+  (the deletion limit still protects against large batches). Nothing is deleted, copied or
+  restored through a symbolic link.
+- **Files changed during a sync are left alone**: a copy rechecks the target right before
+  replacing it (after versioning the old copy); a file whose content changed meanwhile (e.g.
+  while a conflict dialog is open) is looked at again on the next sync. Metadata-only changes
+  (such as cloud hydration) do not block a copy while the content is unchanged.
 - **Optional AI help, only when you ask**: explains what each side changed and which version
   it would keep, and proposes merges for text files. It never resolves a conflict by itself; a
   merge is only applied after you review and approve it, and both old versions are kept. If a
@@ -91,7 +97,8 @@ deletions, and stops to ask whenever something could lose data.
   open-source PDF reader [Folio](https://github.com/Forward-Future/folio).
 - **Name conflicts** (names that differ only by capitalisation or by how a letter like
   "ä" is encoded) are settled with Keep Local / Keep OneDrive: the kept side's content
-  and spelling go to both sides.
+  and spelling go to both sides. Two colliding names on the same side (e.g. on a case-sensitive
+  volume) are reported as a conflict when the other side does not already hold both names.
 - **Safe deletions**: up to *N* new deletions per run are applied automatically; larger
   batches wait in *Pending Deletions*, where you can restore or delete by folder.
   Cloud deletions additionally land in the provider's recycle bin.

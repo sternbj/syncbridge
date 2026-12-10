@@ -20,7 +20,9 @@ import hashlib
 import json
 import lzma
 import os
+import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,6 +50,9 @@ DEFAULT_EXCLUDE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 DEFAULT_EXCLUDE_PREFIXES = ("~$", ".~lock.")
 TEMP_COPY_SUFFIX = ".syncbridge-tmp"
 ANY_TARGET = object()  # copy_file: replace the target whatever it is now
+SYMLINK_TARGET = object()  # current_signature: a symbolic link (never replaced or written through)
+SYMLINK_ERROR_MESSAGE = "the target is a symbolic link or behind one; it is left untouched"
+ROOTS_CHANGED_REASON = "Folders changed during the sync"
 DEFAULT_EXCLUDE_SUFFIXES = (".tmp", ".swp", ".swo", ".crdownload", ".part", TEMP_COPY_SUFFIX)
 DEFAULT_EXCLUDE_PATH_PATTERNS = (
     "**/.env",
@@ -703,13 +708,48 @@ def file_signature(filepath: Path) -> str:
     return stat_signature(filepath.stat())
 
 
-def current_signature(path: Path) -> str | None:
-    """The file's signature now, or None when there is no file."""
+def current_signature(path: Path):
+    """The file's signature now, SYMLINK_TARGET for a symbolic link, or None when there is no file."""
 
     try:
-        return file_signature(path) if path.is_file() else None
+        st = path.lstat()
     except OSError:
         return None
+    if stat.S_ISLNK(st.st_mode):
+        return SYMLINK_TARGET
+    return stat_signature(st) if stat.S_ISREG(st.st_mode) else None
+
+
+def read_checksum_and_stat(filepath: Path) -> tuple[str, os.stat_result]:
+    """Hash a file and return (md5, stat after reading).
+
+    Reading a cloud-only (FileProvider) file can hydrate it and change its ctime or inode,
+    so the stat taken after reading matches the bytes hashed. If size or mtime changed
+    during the read, re-read once so checksum and stat stay consistent.
+    """
+
+    before = filepath.stat()
+    checksum = md5_file(filepath)
+    after = filepath.stat()
+    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        checksum = md5_file(filepath)
+        after = filepath.stat()
+    return checksum, after
+
+
+def target_matches(dst: Path, expected_target, expected_hash: str | None = None) -> bool:
+    """True when dst still matches what the scan saw (allowing metadata-only changes with identical content)."""
+
+    if expected_target is ANY_TARGET:
+        return True
+    now = current_signature(dst)
+    if now is SYMLINK_TARGET:
+        raise RuntimeError(SYMLINK_ERROR_MESSAGE)
+    if now == expected_target:
+        return True
+    if expected_target is None or now is None or expected_hash is None:
+        return False
+    return checksum_or_none(dst) == expected_hash and current_signature(dst) == now
 
 
 def scan_directory(
@@ -768,12 +808,12 @@ def fast_scan_directory(
             if is_excluded_file(rel_path, path_filter) or full_path.is_symlink():
                 continue
             try:
-                stat = full_path.stat()
-                if path_filter and path_filter.excludes_file(stat):
+                stat_before = full_path.stat()
+                if path_filter and path_filter.excludes_file(stat_before):
                     if filtered_out is not None:
                         filtered_out.add(rel_path)
                     continue
-                signature = stat_signature(stat)
+                signature = stat_signature(stat_before)
                 if (
                     not force_full
                     and rel_path not in force_paths
@@ -781,13 +821,19 @@ def fast_scan_directory(
                     and prev_signatures.get(rel_path) == signature
                 ):
                     checksum = prev_checksums[rel_path]
+                    stat_after = stat_before
                 else:
-                    checksum = md5_file(full_path)
+                    checksum, stat_after = read_checksum_and_stat(full_path)
+                    if path_filter and path_filter.excludes_file(stat_after):
+                        if filtered_out is not None:
+                            filtered_out.add(rel_path)
+                        continue
+                    signature = stat_signature(stat_after)
             except OSError as exc:
                 unreadable[rel_path] = str(exc)
                 continue
             checksums[rel_path] = checksum
-            mtimes[rel_path] = stat.st_mtime
+            mtimes[rel_path] = stat_after.st_mtime
             signatures[rel_path] = signature
 
     if listing_errors:
@@ -975,29 +1021,36 @@ def copy_file(
     keep_old=None,
     on_written=None,
     expected_target=ANY_TARGET,
+    expected_hash: str | None = None,
+    src_rel_path: str | None = None,
 ) -> bool:
     """Copy via a temporary file, so an interrupted copy never damages the target.
 
     keep_old is called right before an existing target is replaced; on_written gets the
     checksum of the content written and whether a target was replaced, once it is in place.
-    expected_target (a file signature, None for no file, ANY_TARGET for no check) is what the
-    target must still be right before it is replaced.
+    expected_target (a file signature, None for no file, ANY_TARGET for no check) and optional
+    expected_hash are what the target must still match right before it is replaced.
     """
 
-    src = src_base / rel_path
+    src = src_base / (src_rel_path or rel_path)
     dst = dst_base / rel_path
     if dry_run:
         log_msg(f"  [DRY RUN] Would copy: {rel_path}", verbose)
         return True
     temporary = dst.with_name(f".{dst.name}{TEMP_COPY_SUFFIX}")
     try:
+        ensure_no_link(dst_base, rel_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         written = copy_with_checksum(src, temporary)
-        if expected_target is not ANY_TARGET and current_signature(dst) != expected_target:
+        if not target_matches(dst, expected_target, expected_hash):
             raise RuntimeError("the target changed since it was read; it is left for the next sync")
-        replaced = dst.exists()
+        replaced = dst.is_file() and not dst.is_symlink()
         if keep_old and replaced:
             keep_old()
+        # Recheck immediately before replacing so an edit or link swap during keep_old() is never lost.
+        ensure_no_link(dst_base, rel_path)
+        if not target_matches(dst, expected_target, expected_hash):
+            raise RuntimeError("the target changed since it was read; it is left for the next sync")
         os.replace(temporary, dst)
         if on_written:
             on_written(written, replaced)
@@ -1024,6 +1077,7 @@ def copy_for_action(
     dry_run: bool = False,
     on_written=None,
     expected_target=ANY_TARGET,
+    expected_hash: str | None = None,
 ) -> bool:
     """Run a copy action; the replaced target version is kept per deletion handling."""
 
@@ -1038,6 +1092,7 @@ def copy_for_action(
         keep_old=lambda: keep_version(pair, target, rel_path, move=False),
         on_written=on_written,
         expected_target=expected_target,
+        expected_hash=expected_hash,
     )
 
 
@@ -1591,7 +1646,7 @@ def office_info(path: Path, content: bool = True) -> dict | None:
                     text = excel_cell_text(element, Path(name).stem, strings) if paragraph_tag == "c" else xml_text(element)
                     if text:
                         paragraphs.append(text)
-    except (OSError, ElementTree.ParseError, KeyError, *ZIP_ERRORS):
+    except (OSError, ElementTree.ParseError, KeyError, RuntimeError, NotImplementedError, *ZIP_ERRORS):
         return None
     return {**info, "paragraphs": paragraphs}
 
@@ -1726,7 +1781,7 @@ def office_parts(path: Path) -> dict[str, object] | None:
                 else (item.CRC, item.file_size)
                 for item in archive.infolist()
             }
-    except (OSError, ElementTree.ParseError, *ZIP_ERRORS):
+    except (OSError, ElementTree.ParseError, RuntimeError, NotImplementedError, *ZIP_ERRORS):
         return None
 
 
@@ -1972,11 +2027,15 @@ def apply_merge(pair: SyncPair, rel_path: str, merged_text: str) -> None:
     if not is_text_file(rel_path):
         raise ValueError("Only text files can be merged automatically; keep one version instead")
     for side in ("local", "onedrive"):
-        if not (side_dir(pair, side) / rel_path).is_file():
+        base = side_dir(pair, side)
+        ensure_no_link(base, rel_path)
+        if not (base / rel_path).is_file():
             raise ValueError("Cannot merge: the file is missing on one side")
     for side in ("local", "onedrive"):
+        base = side_dir(pair, side)
         keep_version(pair, side, rel_path, move=False)
-        atomic_write_text(side_dir(pair, side) / rel_path, merged_text)
+        ensure_no_link(base, rel_path)
+        atomic_write_text(base / rel_path, merged_text)
     if md5_file(pair.local_dir / rel_path) != md5_file(pair.onedrive_dir / rel_path):
         raise RuntimeError(f"Merged files differ for [{pair.name}] {rel_path}")
 
@@ -2266,6 +2325,8 @@ def find_safe_renames(
 
 
 def canonical_rel_path(rel_path: str) -> str:
+    if rel_path.isascii():
+        return rel_path.lower()
     return unicodedata.normalize("NFC", rel_path).casefold()
 
 
@@ -2273,24 +2334,85 @@ def find_name_mismatch_conflicts(
     current_local: dict[str, str],
     current_onedrive: dict[str, str],
 ) -> tuple[list[dict], set[str]]:
-    local_only = set(current_local) - set(current_onedrive)
-    onedrive_only = set(current_onedrive) - set(current_local)
-    local_by_key: dict[str, list[str]] = {}
-    onedrive_by_key: dict[str, list[str]] = {}
-    for path in local_only:
-        local_by_key.setdefault(canonical_rel_path(path), []).append(path)
-    for path in onedrive_only:
-        onedrive_by_key.setdefault(canonical_rel_path(path), []).append(path)
+    only_local = current_local.keys() - current_onedrive.keys()
+    only_onedrive = current_onedrive.keys() - current_local.keys()
+    if not only_local and not only_onedrive:
+        return [], set()
+
+    local_first: dict[str, str] = {}
+    local_multi: dict[str, list[str]] = {}
+    onedrive_first: dict[str, str] = {}
+    onedrive_multi: dict[str, list[str]] = {}
+    diff_keys: set[str] = set()
+    candidate_keys: set[str] = set()
+
+    def add_path(
+        first: dict[str, str],
+        multi: dict[str, list[str]],
+        other_first: dict[str, str],
+        key: str,
+        path: str,
+    ) -> None:
+        if key in multi:
+            multi[key].append(path)
+            candidate_keys.add(key)
+        elif key in first:
+            multi[key] = [first[key], path]
+            candidate_keys.add(key)
+        else:
+            first[key] = path
+            if key in other_first:
+                candidate_keys.add(key)
+
+    for path in only_local:
+        key = canonical_rel_path(path)
+        diff_keys.add(key)
+        add_path(local_first, local_multi, onedrive_first, key, path)
+    for path in only_onedrive:
+        key = canonical_rel_path(path)
+        diff_keys.add(key)
+        add_path(onedrive_first, onedrive_multi, local_first, key, path)
+
+    # Shared paths (identical spelling on both sides) can only collide with a one-sided path.
+    if len(current_local) > len(only_local):
+        for path in current_local:
+            if path in current_onedrive:
+                key = canonical_rel_path(path)
+                if key in diff_keys:
+                    add_path(local_first, local_multi, onedrive_first, key, path)
+                    add_path(onedrive_first, onedrive_multi, local_first, key, path)
+
+    def side_paths(first: dict[str, str], multi: dict[str, list[str]], key: str) -> list[str]:
+        if key in multi:
+            return sorted(multi[key])
+        return [first[key]] if key in first else []
 
     conflicts: list[dict] = []
     paths: set[str] = set()
-    for key in sorted(set(local_by_key) & set(onedrive_by_key)):
-        local_paths = sorted(local_by_key[key])
-        onedrive_paths = sorted(onedrive_by_key[key])
+    for key in sorted(candidate_keys):
+        local_paths = side_paths(local_first, local_multi, key)
+        onedrive_paths = side_paths(onedrive_first, onedrive_multi, key)
+        if len(local_paths) > 1 or len(onedrive_paths) > 1:
+            colliding = sorted(set(local_paths) | set(onedrive_paths))
+            paths.update(colliding)
+            primary, secondary = colliding[0], colliding[1]
+            conflicts.append(
+                {
+                    "file": primary,
+                    "related_file": secondary,
+                    "related_files": colliding,
+                    "reason": CASE_COLLISION_REASON,
+                    "local_hash": current_local.get(primary),
+                    "onedrive_hash": current_onedrive.get(primary),
+                }
+            )
+            continue
         if len(local_paths) != 1 or len(onedrive_paths) != 1:
             continue
         local_path = local_paths[0]
         onedrive_path = onedrive_paths[0]
+        if local_path == onedrive_path:
+            continue
         paths.update({local_path, onedrive_path})
         if current_local[local_path] == current_onedrive[onedrive_path]:
             # APFS and OneDrive can expose the same filename with different case
@@ -2300,7 +2422,7 @@ def find_name_mismatch_conflicts(
             {
                 "file": local_path,
                 "related_file": onedrive_path,
-                "reason": "Name differs by case or Unicode normalization",
+                "reason": NAME_CONFLICT_REASON,
                 "local_hash": current_local[local_path],
                 "onedrive_hash": current_onedrive[onedrive_path],
             }
@@ -2315,6 +2437,8 @@ def paths_from_conflicts(conflicts: list[dict]) -> set[str]:
         for conflict in conflicts
         if conflict.get("related_file")
     )
+    for conflict in conflicts:
+        paths.update(conflict.get("related_files") or ())
     return paths
 
 
@@ -2383,7 +2507,7 @@ def scan_pair(
 ) -> tuple[dict, set[str], set[str]]:
     """Scan both sides; return (state, unreadable paths, filtered-out paths)."""
 
-    state: dict = {"timestamp": datetime.now().isoformat(), "roots": root_identity(pair)}
+    state: dict = {"timestamp": datetime.now().isoformat(), "roots": root_identity(pair, fresh=True)}
     unreadable: set[str] = set()
     filtered: set[str] = set()
     for side, base in (("local", pair.local_dir), ("onedrive", pair.onedrive_dir)):
@@ -2628,6 +2752,7 @@ def run_copy_actions(
     written: dict[str, str] | None = None,
     replaced: set[str] | None = None,
     expected_targets: dict[str, dict[str, str]] | None = None,
+    expected_hashes: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[str], list[str], set[str]]:
     """Run copy actions; return (to OneDrive, to local, failed paths).
 
@@ -2651,7 +2776,11 @@ def run_copy_actions(
 
         target = "onedrive" if action == "copy_local_to_onedrive" else "local"
         expected = expected_targets[target].get(rel_path) if expected_targets is not None else ANY_TARGET
-        if copy_for_action(pair, action, rel_path, verbose, dry_run, on_written=record, expected_target=expected):
+        expected_hash = expected_hashes[target].get(rel_path) if expected_hashes is not None else None
+        if copy_for_action(
+            pair, action, rel_path, verbose, dry_run, on_written=record,
+            expected_target=expected, expected_hash=expected_hash,
+        ):
             done.append(rel_path)
         else:
             failed.add(rel_path)
@@ -2660,6 +2789,10 @@ def run_copy_actions(
 
 def scanned_signatures(scan_state: dict) -> dict[str, dict[str, str]]:
     return {side: scan_state.get(f"{side}_signatures", {}) for side in ("local", "onedrive")}
+
+
+def scanned_hashes(scan_state: dict) -> dict[str, dict[str, str]]:
+    return {side: scan_state.get(side, {}) for side in ("local", "onedrive")}
 
 
 def settle_copied_paths(next_state: dict, written: dict[str, str], paths: set[str]) -> set[str]:
@@ -2748,27 +2881,90 @@ OVERRIDE_ACTIONS = (
 )
 
 
+def filter_overrides_for_roots(
+    pair: SyncPair,
+    overrides: dict[str, object] | None,
+    current_roots: list[str],
+    verbose: bool = False,
+) -> dict[str, object]:
+    """Drop preview overrides that were chosen for different pair folders."""
+
+    if not overrides:
+        return {}
+    kept: dict[str, object] = {}
+    for rel_path, entry in overrides.items():
+        if (
+            isinstance(entry, dict)
+            and entry.get("roots") is not None
+            and list(entry["roots"]) != list(current_roots)
+        ):
+            log_msg(
+                f"  OVERRIDE ignored [{pair.name}] {rel_path}: folders changed since the preview",
+                verbose,
+            )
+            continue
+        kept[rel_path] = entry
+    return kept
+
+
 def apply_overrides(
     pair: SyncPair,
     actions: list[tuple[str, str]],
     conflicts: list[dict],
-    overrides: dict[str, str],
-) -> tuple[list[tuple[str, str]], list[dict], list[tuple[str, str]], set[str]]:
+    overrides: dict[str, object],
+    *,
+    scan_state: dict | None = None,
+    first_sync: bool = False,
+    verbose: bool = False,
+) -> tuple[list[tuple[str, str]], list[dict], list[tuple[str, str]], set[str], set[str]]:
     """Replace planned actions and conflicts by the actions chosen in the preview.
 
-    Returns (actions, conflicts, chosen deletions, skipped paths). Skipped paths
-    keep their previous state, so they show up again in the next preview.
+    Returns (actions, conflicts, chosen deletions, skipped paths, refused paths).
+    Skipped paths keep their previous state, so they show up again in the next preview.
+    Refused paths had a stale version (changed since preview) or an unsafe first-sync delete.
     """
 
     if not overrides:
-        return actions, conflicts, [], set()
-    actions = [item for item in actions if item[1] not in overrides]
-    conflicts = [item for item in conflicts if item["file"] not in overrides]
-    deletes: list[tuple[str, str]] = []
-    skipped: set[str] = set()
-    for rel_path, action in sorted(overrides.items()):
+        return actions, conflicts, [], set(), set()
+
+    valid: dict[str, str] = {}
+    stale: set[str] = set()
+    refused: set[str] = set()
+    for rel_path, raw in sorted(overrides.items()):
+        action = raw["action"] if isinstance(raw, dict) else raw
         if action not in OVERRIDE_ACTIONS:
             raise ValueError(f"Unknown override action for {rel_path}: {action}")
+        expected = raw.get("expected") if isinstance(raw, dict) else None
+        if expected is not None and scan_state is not None:
+            actual = {side: scan_state.get(side, {}).get(rel_path) for side in ("local", "onedrive")}
+            if not isinstance(expected, dict) or any(actual[side] != expected.get(side) for side in ("local", "onedrive")):
+                log_msg(
+                    f"  OVERRIDE skipped [{pair.name}] {rel_path}: file changed since the preview",
+                    verbose,
+                )
+                stale.add(rel_path)
+                continue
+        if first_sync and action.startswith("delete_") and scan_state is not None:
+            target_side = "onedrive" if action == "delete_onedrive" else "local"
+            other = other_side(target_side)
+            in_target = rel_path in scan_state.get(target_side, {})
+            in_other = rel_path in scan_state.get(other, {})
+            if not in_target or in_other:
+                log_msg(
+                    f"  ERROR [{pair.name}]: Cannot apply {action} on first sync for {rel_path}",
+                    verbose,
+                )
+                refused.add(rel_path)
+                continue
+        valid[rel_path] = action
+
+    # Stale or refused overrides do not overwrite/delete files, and keep any existing conflict open.
+    blocked_actions = set(valid) | stale | refused
+    actions = [item for item in actions if item[1] not in blocked_actions]
+    conflicts = [item for item in conflicts if item["file"] not in valid]
+    deletes: list[tuple[str, str]] = []
+    skipped: set[str] = set(stale)
+    for rel_path, action in sorted(valid.items()):
         if action == "skip":
             skipped.add(rel_path)
         elif action.startswith("delete_"):
@@ -2779,7 +2975,7 @@ def apply_overrides(
                 actions.append((action, rel_path))
             else:
                 skipped.add(rel_path)
-    return actions, conflicts, deletes, skipped
+    return actions, conflicts, deletes, skipped, refused
 
 
 FOLDER_RESULT_FIELDS = {
@@ -2888,6 +3084,7 @@ def pair_result(pair: SyncPair, state: dict, **fields) -> dict:
         "unreadable_files": [],
         "conflicts": [],
         "errors": 0,
+        "scan": {},
     }
     unknown = set(fields) - set(result)
     if unknown:
@@ -2906,6 +3103,39 @@ def without_paths(mapping: dict[str, str], paths: set[str]) -> dict[str, str]:
     return {path: value for path, value in mapping.items() if path not in paths}
 
 
+class RootsChangedError(Exception):
+    """Raised when a pair's folders or mounted volumes change mid-sync."""
+
+
+def roots_changed_during_run(
+    pair: SyncPair,
+    expected_roots: list[str],
+    verbose: bool,
+    *,
+    observed_roots: list[str] | None = None,
+) -> bool:
+    """True if either pair root was replaced or remounted to a different folder/drive mid-run."""
+
+    if (observed_roots is None or roots_match(expected_roots, observed_roots)) and roots_match(
+        expected_roots, root_identity(pair, fresh=True)
+    ):
+        return False
+    log_msg(f"ERROR [{pair.name}]: {ROOTS_CHANGED_REASON}. Skipping pair.", verbose)
+    return True
+
+
+def ensure_roots_unchanged(
+    pair: SyncPair,
+    expected_roots: list[str],
+    verbose: bool,
+    *,
+    observed_roots: list[str] | None = None,
+    enabled: bool = True,
+) -> None:
+    if enabled and roots_changed_during_run(pair, expected_roots, verbose, observed_roots=observed_roots):
+        raise RootsChangedError()
+
+
 def sync_pair(
     pair: SyncPair,
     prev_pair_state: dict | None,
@@ -2917,7 +3147,7 @@ def sync_pair(
     force_full: bool = False,
     delete_limit: int | None = None,
     held_deletions: set[tuple[str, str]] | None = None,
-    overrides: dict[str, str] | None = None,
+    overrides: dict[str, object] | None = None,
 ) -> dict:
     """Sync one pair.
 
@@ -2928,32 +3158,37 @@ def sync_pair(
     """
 
     log_msg(f"Pair [{pair.name}] start", verbose)
+    saved_prev_state = prev_pair_state
     prev_pair_state = filter_excluded_state(prev_pair_state, pair)
     directions = effective_directions(pair)
 
     if not pair.local_dir.exists():
         reason = "Local root directory is missing"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
-        return skipped_pair_result(pair, prev_pair_state, reason)
+        return skipped_pair_result(pair, saved_prev_state, reason)
     if not directory_readable(pair.local_dir):
         reason = "Local directory is not readable"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
-        return skipped_pair_result(pair, prev_pair_state, reason)
+        return skipped_pair_result(pair, saved_prev_state, reason)
     if not pair.onedrive_dir.exists():
         reason = f"Folder {pair.onedrive_dir} is missing"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
-        return skipped_pair_result(pair, prev_pair_state, reason)
+        return skipped_pair_result(pair, saved_prev_state, reason)
     if not directory_readable(pair.onedrive_dir):
         reason = f"Folder {pair.onedrive_dir} is not readable"
         log_msg(f"ERROR [{pair.name}]: {reason}. Skipping pair.", verbose)
-        return skipped_pair_result(pair, prev_pair_state, reason)
+        return skipped_pair_result(pair, saved_prev_state, reason)
 
-    if prev_pair_state and prev_pair_state.get("roots", root_identity(pair)) != root_identity(pair):
+    saved_roots = prev_pair_state.get("roots") if prev_pair_state else None
+    initial_roots = root_identity(pair, fresh=True)
+    if prev_pair_state and not roots_match(saved_roots, initial_roots):
         # The pair points at other folders (or a folder was replaced): the old baseline says
         # nothing about them, and files missing there must not look deleted. Start like a
         # first sync. (Checked only now: a skipped run keeps the old baseline.)
         log_msg(f"  Folders of [{pair.name}] changed; starting like a first sync", verbose)
         prev_pair_state = None
+        saved_roots = None
+    expected_roots = merge_root_identity(saved_roots, initial_roots)
     if prev_pair_state is None and pair.variant != "two-way":
         # One-way variants decide by direction, even on the first run.
         prev_pair_state = {"local": {}, "onedrive": {}, "local_dirs": [], "onedrive_dirs": []}
@@ -2966,77 +3201,313 @@ def sync_pair(
     full_scan = force_full or not has_signatures
     mode = "full verification" if full_scan else "safe fast mode"
     try:
-        log_msg(f"Scanning [{pair.name}] ({mode})...", verbose)
-        scan_state, unreadable_paths, filtered_paths = scan_pair(
-            pair, prev_pair_state or {}, force_full=full_scan
-        )
-    except ScanIncompleteError as exc:
-        reason = str(exc)
-        log_msg(f"ERROR [{pair.name}]: {reason}. No actions taken.", verbose)
-        return skipped_pair_result(pair, prev_pair_state, reason)
+        try:
+            log_msg(f"Scanning [{pair.name}] ({mode})...", verbose)
+            scan_state, unreadable_paths, filtered_paths = scan_pair(
+                pair, prev_pair_state or {}, force_full=full_scan
+            )
+        except ScanIncompleteError as exc:
+            reason = str(exc)
+            log_msg(f"ERROR [{pair.name}]: {reason}. No actions taken.", verbose)
+            return skipped_pair_result(pair, saved_prev_state, reason)
 
-    # Files outside the size/age filter are left alone on both sides.
-    scan_state = drop_state_paths(scan_state, filtered_paths)
-    if prev_pair_state is not None:
-        prev_pair_state = drop_state_paths(prev_pair_state, filtered_paths)
-    current_local, current_onedrive = scan_state["local"], scan_state["onedrive"]
-    log_msg(
-        f"  Files found: {side_title(pair, 'local')} {len(current_local)}, {side_names(pair)['onedrive']} {len(current_onedrive)}",
-        verbose,
-    )
+        ensure_roots_unchanged(pair, expected_roots, verbose, observed_roots=scan_state.get("roots"))
 
-    # Unreadable files are frozen: no copy, rename or deletion is derived from
-    # them, and their previous baseline is kept until they can be read again.
-    for rel_path in sorted(unreadable_paths)[:SUMMARY_PATH_LIMIT]:
-        log_msg(f"  UNREADABLE [{pair.name}], left untouched: {rel_path}", verbose)
-    active_local = without_paths(current_local, unreadable_paths)
-    active_onedrive = without_paths(current_onedrive, unreadable_paths)
+        # Files outside the size/age filter are left alone on both sides.
+        scan_state = drop_state_paths(scan_state, filtered_paths)
+        if prev_pair_state is not None:
+            prev_pair_state = drop_state_paths(prev_pair_state, filtered_paths)
+        current_local, current_onedrive = scan_state["local"], scan_state["onedrive"]
+        log_msg(
+            f"  Files found: {side_title(pair, 'local')} {len(current_local)}, {side_names(pair)['onedrive']} {len(current_onedrive)}",
+            verbose,
+        )
 
-    if prev_pair_state is None:
-        log_msg(f"First run for pair [{pair.name}] — initializing state...", verbose)
-        copy_actions, conflicts = initial_sync(pair, active_local, active_onedrive, verbose)
-        # Preview choices count here too; a deletion is never chosen on a first sync.
-        copy_actions, conflicts, _, skipped_by_override = apply_overrides(
-            pair, copy_actions, conflicts, overrides or {}
+        # Unreadable files are frozen: no copy, rename or deletion is derived from
+        # them, and their previous baseline is kept until they can be read again.
+        for rel_path in sorted(unreadable_paths)[:SUMMARY_PATH_LIMIT]:
+            log_msg(f"  UNREADABLE [{pair.name}], left untouched: {rel_path}", verbose)
+        active_local = without_paths(current_local, unreadable_paths)
+        active_onedrive = without_paths(current_onedrive, unreadable_paths)
+
+        active_overrides = filter_overrides_for_roots(pair, overrides, expected_roots, verbose)
+
+        if prev_pair_state is None:
+            log_msg(f"First run for pair [{pair.name}] — initializing state...", verbose)
+            copy_actions, conflicts = initial_sync(pair, active_local, active_onedrive, verbose)
+            copy_actions, conflicts, override_deletes, skipped_by_override, refused_overrides = apply_overrides(
+                pair, copy_actions, conflicts, active_overrides,
+                scan_state=scan_state, first_sync=True, verbose=verbose,
+            )
+            # One-sided files are copied before any dialog, so a file that arrives while the
+            # user is asked is never overwritten by a copy planned earlier.
+            ensure_roots_unchanged(pair, expected_roots, verbose, enabled=not dry_run)
+            written: dict[str, str] = {}
+            targets = scanned_signatures(scan_state)
+            hashes = scanned_hashes(scan_state)
+            to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
+                pair, copy_actions, verbose, dry_run, written=written, expected_targets=targets, expected_hashes=hashes
+            )
+            deleted_onedrive_files: list[str] = []
+            deleted_local_files: list[str] = []
+            delete_failed: set[str] = set()
+            for action, rel_path in override_deletes:
+                side = "onedrive" if action == "delete_onedrive" else "local"
+                target_path = side_dir(pair, side) / rel_path
+                if goes_through_a_link(side_dir(pair, side), rel_path):
+                    log_msg(f"  ERROR deleting {rel_path}: {SYMLINK_ERROR_MESSAGE}", verbose)
+                    delete_failed.add(rel_path)
+                elif not dry_run and not target_matches(
+                    target_path, targets[side].get(rel_path), hashes[side].get(rel_path)
+                ):
+                    log_msg(f"  ERROR deleting {rel_path}: the file changed since it was read", verbose)
+                    delete_failed.add(rel_path)
+                elif delete_from_side(pair, action, rel_path, verbose, dry_run):
+                    (deleted_onedrive_files if side == "onedrive" else deleted_local_files).append(rel_path)
+                else:
+                    delete_failed.add(rel_path)
+            decided: list[dict] = []
+            resolved_actions, conflicts = resolve_conflicts_for_run(
+                pair, conflicts, interactive, verbose, dry_run, decided
+            )
+            ensure_roots_unchanged(pair, expected_roots, verbose, enabled=not dry_run)
+            replaced: set[str] = set()
+            resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
+                pair, resolved_actions, verbose, dry_run, written=written, replaced=replaced,
+                expected_targets=targets, expected_hashes=hashes,
+            )
+            to_onedrive_files += resolved_onedrive
+            to_local_files += resolved_local
+            failed_paths = sorted(copy_failed | resolved_failed | delete_failed | refused_overrides)
+            record_copied_decisions(decided, written, replaced)
+            folder_results = sync_folders(pair, None, scan_state, directions, verbose, dry_run)
+
+            next_state: dict = {}
+            post_scan_error = None
+            if not dry_run:
+                ensure_roots_unchanged(pair, expected_roots, verbose)
+                affected = set(
+                    to_onedrive_files + to_local_files + deleted_onedrive_files + deleted_local_files + failed_paths
+                )
+                try:
+                    next_state = refresh_pair_state(
+                        pair, scan_state, force_paths=affected
+                    )
+                    ensure_roots_unchanged(pair, expected_roots, verbose, observed_roots=next_state.get("roots"))
+                    next_state["roots"] = merge_root_identity(expected_roots, next_state.get("roots"))
+                    keep_unsynced_state(
+                        next_state,
+                        None,
+                        written,
+                        paths_from_conflicts(conflicts) | set(failed_paths) | unreadable_paths | skipped_by_override,
+                    )
+                except ScanIncompleteError as exc:
+                    post_scan_error = str(exc)
+                    next_state = saved_prev_state or {}
+                    log_msg(f"ERROR [{pair.name}]: Post-sync verification failed: {exc}", verbose)
+
+            return pair_result(
+                pair,
+                next_state,
+                skip_reason=post_scan_error,
+                to_onedrive_files=to_onedrive_files,
+                to_local_files=to_local_files,
+                deleted_onedrive_files=deleted_onedrive_files,
+                deleted_local_files=deleted_local_files,
+                unreadable_files=sorted(unreadable_paths),
+                conflicts=conflicts,
+                errors=len(failed_paths) + (1 if post_scan_error else 0),
+                scan=scan_state if dry_run else {},
+                **folder_results,
+            )
+
+        active_prev_local = without_paths(prev_pair_state.get("local", {}), unreadable_paths)
+        active_prev_onedrive = without_paths(
+            prev_pair_state.get("onedrive", {}), unreadable_paths
         )
-        # One-sided files are copied before any dialog, so a file that arrives while the
-        # user is asked is never overwritten by a copy planned earlier.
-        written: dict[str, str] = {}
-        targets = scanned_signatures(scan_state)
-        to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-            pair, copy_actions, verbose, dry_run, written=written, expected_targets=targets
+        rename_actions, _ = find_safe_renames(
+            active_local,
+            active_onedrive,
+            active_prev_local,
+            active_prev_onedrive,
         )
+        # A rename is only mirrored when the variant propagates both the new and
+        # the deleted name of the renamed side.
+        rename_actions = [
+            rename
+            for rename in rename_actions
+            if renames_follow_directions(rename[0], directions)
+            and not ({rename[1], rename[2]} & set(active_overrides))
+        ]
+        rename_paths = {path for _, old, new in rename_actions for path in (old, new)}
+        name_conflicts, name_conflict_paths = find_name_mismatch_conflicts(
+            without_paths(active_local, rename_paths),
+            without_paths(active_onedrive, rename_paths),
+        )
+        ignored_paths = rename_paths | name_conflict_paths
+        comparable_local = without_paths(active_local, ignored_paths)
+        comparable_onedrive = without_paths(active_onedrive, ignored_paths)
+        comparable_prev_local = without_paths(active_prev_local, ignored_paths)
+        comparable_prev_onedrive = without_paths(active_prev_onedrive, ignored_paths)
+        actions, conflicts = classify_changes(
+            comparable_local,
+            comparable_onedrive,
+            comparable_prev_local,
+            comparable_prev_onedrive,
+            directions,
+        )
+        actions, conflicts, override_deletes, skipped_by_override, refused_overrides = apply_overrides(
+            pair, actions, conflicts, active_overrides, scan_state=scan_state, verbose=verbose
+        )
+        actions = protect_deletions(pair, actions)
+        conflicts = name_conflicts + conflicts
+        conflicts = [{"pair": pair.key, **conflict} for conflict in conflicts]
+        copy_actions = [item for item in actions if "delete" not in item[0]]
+        delete_actions = [item for item in actions if "delete" in item[0]]
+
+        local_name, other_name = side_title(pair, "local"), side_title(pair, "onedrive")
+        labels = {
+            "copy_local_to_onedrive": f"{local_name} -> {other_name}",
+            "copy_onedrive_to_local": f"{other_name} -> {local_name}",
+            "delete_onedrive": f"Delete from {other_name}",
+            "delete_local": f"Delete from {local_name}",
+        }
+        rename_labels = {
+            "rename_onedrive": f"Rename on {other_name}",
+            "rename_local": f"Rename on {local_name}",
+        }
+        for action, source_path, destination_path in rename_actions:
+            log_msg(
+                f"  [{pair.name}] {rename_labels[action]}: "
+                f"{source_path} -> {destination_path}",
+                verbose,
+            )
+        for action, rel_path in copy_actions:
+            log_msg(f"  [{pair.name}] {labels[action]}: {rel_path}", verbose)
+        for action, rel_path in delete_actions[:SUMMARY_PATH_LIMIT]:
+            log_msg(f"  [{pair.name}] {labels[action]}: {rel_path}", verbose)
+        if len(delete_actions) > SUMMARY_PATH_LIMIT:
+            log_msg(
+                f"  ... and {len(delete_actions) - SUMMARY_PATH_LIMIT} more pending delete actions "
+                f"for [{pair.name}]",
+                verbose,
+            )
+        for conflict in conflicts:
+            log_msg(f"  CONFLICT [{pair.name}]: {conflict['file']} ({conflict['reason']})", verbose)
+
         decided: list[dict] = []
         resolved_actions, conflicts = resolve_conflicts_for_run(
             pair, conflicts, interactive, verbose, dry_run, decided
         )
-        replaced: set[str] = set()
-        resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
-            pair, resolved_actions, verbose, dry_run, written=written, replaced=replaced, expected_targets=targets
-        )
-        to_onedrive_files += resolved_onedrive
-        to_local_files += resolved_local
-        failed_paths = sorted(copy_failed | resolved_failed)
-        record_copied_decisions(decided, written, replaced)
-        folder_results = sync_folders(pair, None, scan_state, directions, verbose, dry_run)
+        copy_actions.extend(resolved_actions)
 
-        next_state: dict = {}
+        ensure_roots_unchanged(pair, expected_roots, verbose, enabled=not dry_run)
+
+        failed_paths: set[str] = set(refused_overrides)
+        renamed_onedrive_files: list[tuple[str, str]] = []
+        renamed_local_files: list[tuple[str, str]] = []
+        for action, source_path, destination_path in rename_actions:
+            base_dir = pair.onedrive_dir if action == "rename_onedrive" else pair.local_dir
+            if rename_file(base_dir, source_path, destination_path, verbose, dry_run):
+                renamed = (source_path, destination_path)
+                if action == "rename_onedrive":
+                    renamed_onedrive_files.append(renamed)
+                else:
+                    renamed_local_files.append(renamed)
+            else:
+                failed_paths.update({source_path, destination_path})
+
+        written: dict[str, str] = {}
+        replaced: set[str] = set()
+        to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
+            pair, copy_actions, verbose, dry_run, written=written, replaced=replaced,
+            expected_targets=scanned_signatures(scan_state), expected_hashes=scanned_hashes(scan_state),
+        )
+        failed_paths |= copy_failed
+        record_copied_decisions(decided, written, replaced)
+
+        deleted_onedrive_files: list[str] = []
+        deleted_local_files: list[str] = []
+        held_deletions = held_deletions or set()
+        to_hold: list[tuple[str, str]] = []
+        hold_reason = ""
+        if delete_actions and no_delete:
+            to_hold, hold_reason = list(delete_actions), "--no-delete"
+        elif delete_actions and delete_limit is not None:
+            new_actions = [item for item in delete_actions if item not in held_deletions]
+            if len(new_actions) > delete_limit:
+                to_hold = list(delete_actions)
+                hold_reason = f"{len(new_actions)} new deletions exceed limit {delete_limit}"
+            else:
+                to_hold = [item for item in delete_actions if item in held_deletions]
+                hold_reason = "awaiting review"
+        elif delete_actions and interactive and not dry_run:
+            printable_items = [
+                f"[{pair.name}] {side_title(pair, 'onedrive' if action == 'delete_onedrive' else 'local')}: {path}"
+                for action, path in delete_actions
+            ]
+            if not show_deletion_dialog(printable_items):
+                to_hold, hold_reason = list(delete_actions), "cancelled by user"
+
+        held_set = set(to_hold)
+        delete_actions = [item for item in delete_actions if item not in held_set]
+        delete_actions += override_deletes  # chosen explicitly in the preview
+        skipped_delete_actions = to_hold
+        skipped_delete_files = [path for _, path in to_hold]
+        for rel_path in skipped_delete_files[:SUMMARY_PATH_LIMIT]:
+            log_msg(f"  HELD delete [{pair.name}] ({hold_reason}): {rel_path}", verbose)
+        if len(skipped_delete_files) > SUMMARY_PATH_LIMIT:
+            log_msg(
+                f"  ... and {len(skipped_delete_files) - SUMMARY_PATH_LIMIT} more held deletes "
+                f"for [{pair.name}]",
+                verbose,
+            )
+
+        ensure_roots_unchanged(pair, expected_roots, verbose, enabled=bool(delete_actions) and not dry_run)
+
+        for action, rel_path in delete_actions:
+            if delete_from_side(pair, action, rel_path, verbose, dry_run):
+                if action == "delete_onedrive":
+                    deleted_onedrive_files.append(rel_path)
+                else:
+                    deleted_local_files.append(rel_path)
+            else:
+                failed_paths.add(rel_path)
+
+        ensure_roots_unchanged(pair, expected_roots, verbose, enabled=not dry_run)
+
+        folder_results = sync_folders(pair, prev_pair_state, scan_state, directions, verbose, dry_run)
+
+        next_state = prev_pair_state
         post_scan_error = None
         if not dry_run:
-            affected = set(to_onedrive_files + to_local_files + failed_paths)
+            ensure_roots_unchanged(pair, expected_roots, verbose)
+            affected_paths = {
+                path for _, path in copy_actions + delete_actions
+            } | {
+                path
+                for _, source_path, destination_path in rename_actions
+                for path in (source_path, destination_path)
+            } | failed_paths
             try:
                 next_state = refresh_pair_state(
-                    pair, scan_state, force_paths=affected
+                    pair, scan_state, force_paths=affected_paths
                 )
+                ensure_roots_unchanged(pair, expected_roots, verbose, observed_roots=next_state.get("roots"))
+                next_state["roots"] = merge_root_identity(expected_roots, next_state.get("roots"))
                 keep_unsynced_state(
                     next_state,
-                    None,
+                    prev_pair_state,
                     written,
-                    paths_from_conflicts(conflicts) | set(failed_paths) | unreadable_paths | skipped_by_override,
+                    paths_from_conflicts(conflicts)
+                    | skipped_by_override
+                    | set(skipped_delete_files)
+                    | failed_paths
+                    | unreadable_paths,
                 )
             except ScanIncompleteError as exc:
                 post_scan_error = str(exc)
-                next_state = {}
+                next_state = saved_prev_state or {}
                 log_msg(f"ERROR [{pair.name}]: Post-sync verification failed: {exc}", verbose)
 
         return pair_result(
@@ -3045,209 +3516,20 @@ def sync_pair(
             skip_reason=post_scan_error,
             to_onedrive_files=to_onedrive_files,
             to_local_files=to_local_files,
+            deleted_onedrive_files=deleted_onedrive_files,
+            deleted_local_files=deleted_local_files,
+            renamed_onedrive_files=renamed_onedrive_files,
+            renamed_local_files=renamed_local_files,
+            skipped_delete_files=skipped_delete_files,
+            skipped_delete_actions=skipped_delete_actions,
             unreadable_files=sorted(unreadable_paths),
             conflicts=conflicts,
             errors=len(failed_paths) + (1 if post_scan_error else 0),
+            scan=scan_state if dry_run else {},
             **folder_results,
         )
-
-    active_prev_local = without_paths(prev_pair_state.get("local", {}), unreadable_paths)
-    active_prev_onedrive = without_paths(
-        prev_pair_state.get("onedrive", {}), unreadable_paths
-    )
-    rename_actions, _ = find_safe_renames(
-        active_local,
-        active_onedrive,
-        active_prev_local,
-        active_prev_onedrive,
-    )
-    # A rename is only mirrored when the variant propagates both the new and
-    # the deleted name of the renamed side.
-    rename_actions = [
-        rename
-        for rename in rename_actions
-        if renames_follow_directions(rename[0], directions)
-        and not ({rename[1], rename[2]} & set(overrides or {}))
-    ]
-    rename_paths = {path for _, old, new in rename_actions for path in (old, new)}
-    name_conflicts, name_conflict_paths = find_name_mismatch_conflicts(
-        without_paths(active_local, rename_paths),
-        without_paths(active_onedrive, rename_paths),
-    )
-    ignored_paths = rename_paths | name_conflict_paths
-    comparable_local = without_paths(active_local, ignored_paths)
-    comparable_onedrive = without_paths(active_onedrive, ignored_paths)
-    comparable_prev_local = without_paths(active_prev_local, ignored_paths)
-    comparable_prev_onedrive = without_paths(active_prev_onedrive, ignored_paths)
-    actions, conflicts = classify_changes(
-        comparable_local,
-        comparable_onedrive,
-        comparable_prev_local,
-        comparable_prev_onedrive,
-        directions,
-    )
-    actions, conflicts, override_deletes, skipped_by_override = apply_overrides(
-        pair, actions, conflicts, overrides or {}
-    )
-    actions = protect_deletions(pair, actions)
-    conflicts = name_conflicts + conflicts
-    conflicts = [{"pair": pair.key, **conflict} for conflict in conflicts]
-    copy_actions = [item for item in actions if "delete" not in item[0]]
-    delete_actions = [item for item in actions if "delete" in item[0]]
-
-    local_name, other_name = side_title(pair, "local"), side_title(pair, "onedrive")
-    labels = {
-        "copy_local_to_onedrive": f"{local_name} -> {other_name}",
-        "copy_onedrive_to_local": f"{other_name} -> {local_name}",
-        "delete_onedrive": f"Delete from {other_name}",
-        "delete_local": f"Delete from {local_name}",
-    }
-    rename_labels = {
-        "rename_onedrive": f"Rename on {other_name}",
-        "rename_local": f"Rename on {local_name}",
-    }
-    for action, source_path, destination_path in rename_actions:
-        log_msg(
-            f"  [{pair.name}] {rename_labels[action]}: "
-            f"{source_path} -> {destination_path}",
-            verbose,
-        )
-    for action, rel_path in copy_actions:
-        log_msg(f"  [{pair.name}] {labels[action]}: {rel_path}", verbose)
-    for action, rel_path in delete_actions[:SUMMARY_PATH_LIMIT]:
-        log_msg(f"  [{pair.name}] {labels[action]}: {rel_path}", verbose)
-    if len(delete_actions) > SUMMARY_PATH_LIMIT:
-        log_msg(
-            f"  ... and {len(delete_actions) - SUMMARY_PATH_LIMIT} more pending delete actions "
-            f"for [{pair.name}]",
-            verbose,
-        )
-    for conflict in conflicts:
-        log_msg(f"  CONFLICT [{pair.name}]: {conflict['file']} ({conflict['reason']})", verbose)
-
-    decided: list[dict] = []
-    resolved_actions, conflicts = resolve_conflicts_for_run(
-        pair, conflicts, interactive, verbose, dry_run, decided
-    )
-    copy_actions.extend(resolved_actions)
-
-    failed_paths: set[str] = set()
-    renamed_onedrive_files: list[tuple[str, str]] = []
-    renamed_local_files: list[tuple[str, str]] = []
-    for action, source_path, destination_path in rename_actions:
-        base_dir = pair.onedrive_dir if action == "rename_onedrive" else pair.local_dir
-        if rename_file(base_dir, source_path, destination_path, verbose, dry_run):
-            renamed = (source_path, destination_path)
-            if action == "rename_onedrive":
-                renamed_onedrive_files.append(renamed)
-            else:
-                renamed_local_files.append(renamed)
-        else:
-            failed_paths.update({source_path, destination_path})
-
-    written: dict[str, str] = {}
-    replaced: set[str] = set()
-    to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
-        pair, copy_actions, verbose, dry_run, written=written, replaced=replaced,
-        expected_targets=scanned_signatures(scan_state),
-    )
-    failed_paths |= copy_failed
-    record_copied_decisions(decided, written, replaced)
-
-    deleted_onedrive_files: list[str] = []
-    deleted_local_files: list[str] = []
-    held_deletions = held_deletions or set()
-    to_hold: list[tuple[str, str]] = []
-    hold_reason = ""
-    if delete_actions and no_delete:
-        to_hold, hold_reason = list(delete_actions), "--no-delete"
-    elif delete_actions and delete_limit is not None:
-        new_actions = [item for item in delete_actions if item not in held_deletions]
-        if len(new_actions) > delete_limit:
-            to_hold = list(delete_actions)
-            hold_reason = f"{len(new_actions)} new deletions exceed limit {delete_limit}"
-        else:
-            to_hold = [item for item in delete_actions if item in held_deletions]
-            hold_reason = "awaiting review"
-    elif delete_actions and interactive and not dry_run:
-        printable_items = [
-            f"[{pair.name}] {side_title(pair, 'onedrive' if action == 'delete_onedrive' else 'local')}: {path}"
-            for action, path in delete_actions
-        ]
-        if not show_deletion_dialog(printable_items):
-            to_hold, hold_reason = list(delete_actions), "cancelled by user"
-
-    held_set = set(to_hold)
-    delete_actions = [item for item in delete_actions if item not in held_set]
-    delete_actions += override_deletes  # chosen explicitly in the preview
-    skipped_delete_actions = to_hold
-    skipped_delete_files = [path for _, path in to_hold]
-    for rel_path in skipped_delete_files[:SUMMARY_PATH_LIMIT]:
-        log_msg(f"  HELD delete [{pair.name}] ({hold_reason}): {rel_path}", verbose)
-    if len(skipped_delete_files) > SUMMARY_PATH_LIMIT:
-        log_msg(
-            f"  ... and {len(skipped_delete_files) - SUMMARY_PATH_LIMIT} more held deletes "
-            f"for [{pair.name}]",
-            verbose,
-        )
-
-    for action, rel_path in delete_actions:
-        if delete_from_side(pair, action, rel_path, verbose, dry_run):
-            if action == "delete_onedrive":
-                deleted_onedrive_files.append(rel_path)
-            else:
-                deleted_local_files.append(rel_path)
-        else:
-            failed_paths.add(rel_path)
-
-    folder_results = sync_folders(pair, prev_pair_state, scan_state, directions, verbose, dry_run)
-
-    next_state = prev_pair_state
-    post_scan_error = None
-    if not dry_run:
-        affected_paths = {
-            path for _, path in copy_actions + delete_actions
-        } | {
-            path
-            for _, source_path, destination_path in rename_actions
-            for path in (source_path, destination_path)
-        } | failed_paths
-        try:
-            next_state = refresh_pair_state(
-                pair, scan_state, force_paths=affected_paths
-            )
-            keep_unsynced_state(
-                next_state,
-                prev_pair_state,
-                written,
-                paths_from_conflicts(conflicts)
-                | skipped_by_override
-                | set(skipped_delete_files)
-                | failed_paths
-                | unreadable_paths,
-            )
-        except ScanIncompleteError as exc:
-            post_scan_error = str(exc)
-            next_state = prev_pair_state
-            log_msg(f"ERROR [{pair.name}]: Post-sync verification failed: {exc}", verbose)
-
-    return pair_result(
-        pair,
-        next_state,
-        skip_reason=post_scan_error,
-        to_onedrive_files=to_onedrive_files,
-        to_local_files=to_local_files,
-        deleted_onedrive_files=deleted_onedrive_files,
-        deleted_local_files=deleted_local_files,
-        renamed_onedrive_files=renamed_onedrive_files,
-        renamed_local_files=renamed_local_files,
-        skipped_delete_files=skipped_delete_files,
-        skipped_delete_actions=skipped_delete_actions,
-        unreadable_files=sorted(unreadable_paths),
-        conflicts=conflicts,
-        errors=len(failed_paths) + (1 if post_scan_error else 0),
-        **folder_results,
-    )
+    except RootsChangedError:
+        return skipped_pair_result(pair, saved_prev_state, ROOTS_CHANGED_REASON)
 
 
 CHANGE_FIELDS = (
@@ -3452,9 +3734,9 @@ def sync_all(
     all_conflicts = []
     existing_conflicts = load_conflicts()
 
-    overrides_by_pair: dict[str, dict[str, str]] = {}
+    overrides_by_pair: dict[str, dict[str, dict]] = {}
     for item in overrides or []:
-        overrides_by_pair.setdefault(item["pair"], {})[item["file"]] = item["action"]
+        overrides_by_pair.setdefault(item["pair"], {})[item["file"]] = item
     selected = [pair for pair in config.pairs if pair_names is None or pair.key in pair_names]
     selected_keys = {pair.key for pair in selected}
     all_conflicts.extend(
@@ -3571,13 +3853,32 @@ def preview_payload(pair_names: list[str] | None = None) -> dict:
         pair_names=pair_names,
         quiet=True,
     )
+    scans_by_pair: dict[str, dict] = {}
+    roots_by_pair: dict[str, list[str]] = {}
     actions = []
+
+    def item_context(pair_key: str, path: str) -> dict:
+        scan = scans_by_pair.get(pair_key, {})
+        return {
+            "roots": roots_by_pair.get(pair_key, []),
+            "expected": {side: scan.get(side, {}).get(path) for side in ("local", "onedrive")},
+        }
+
     for result in results:
         pair = result["pair"].key
+        if not result["skipped"]:
+            scan = result.get("scan") or {}
+            scans_by_pair[pair] = scan
+            roots_by_pair[pair] = scan.get("roots") or root_identity(result["pair"])
         for result_field, action in PREVIEW_FIELDS:
-            actions.extend({"pair": pair, "file": path, "action": action} for path in result[result_field])
+            is_file_action = "folder" not in action
+            for path in result[result_field]:
+                entry = {"pair": pair, "file": path, "action": action}
+                if is_file_action:
+                    entry.update(item_context(pair, path))
+                actions.append(entry)
         for action, path in result["skipped_delete_actions"]:
-            actions.append({"pair": pair, "file": path, "action": action, "held": True})
+            actions.append({"pair": pair, "file": path, "action": action, "held": True, **item_context(pair, path)})
         for kind, renamed in (("rename_onedrive", "renamed_onedrive_files"), ("rename_local", "renamed_local_files")):
             actions.extend(
                 {"pair": pair, "file": new, "from": old, "action": kind} for old, new in result[renamed]
@@ -3586,7 +3887,11 @@ def preview_payload(pair_names: list[str] | None = None) -> dict:
     return {
         "actions": actions,
         "conflicts": [
-            {key: conflict.get(key) for key in ("pair", "file", "reason")} for conflict in conflicts
+            {
+                **{key: conflict.get(key) for key in ("pair", "file", "reason")},
+                **(item_context(conflict["pair"], conflict["file"]) if conflict.get("pair") in roots_by_pair else {}),
+            }
+            for conflict in conflicts
         ],
         "skipped_pairs": [
             {"pair": result["pair"].key, "reason": result["skip_reason"]}
@@ -3956,15 +4261,14 @@ def update_state_for_paths(pair: SyncPair, pair_state: dict, paths: set[str]) ->
             fields = (side, f"{side}_signatures", f"{side}_mtimes")
             path = base / rel_path
             try:
-                stat = path.stat()
-                checksum = md5_file(path)
+                checksum, st = read_checksum_and_stat(path)
             except FileNotFoundError:
                 for field in fields:
                     pair_state.setdefault(field, {}).pop(rel_path, None)
                 continue
             pair_state.setdefault(side, {})[rel_path] = checksum
-            pair_state.setdefault(f"{side}_signatures", {})[rel_path] = stat_signature(stat)
-            pair_state.setdefault(f"{side}_mtimes", {})[rel_path] = stat.st_mtime
+            pair_state.setdefault(f"{side}_signatures", {})[rel_path] = stat_signature(st)
+            pair_state.setdefault(f"{side}_mtimes", {})[rel_path] = st.st_mtime
 
 
 def refresh_and_save_pairs(
@@ -4053,7 +4357,7 @@ def restore_pending_deletions(
 def check_planned_folders(item: PendingDeletion, pair: SyncPair) -> None:
     """Refuse a planned deletion or restore once the pair points at other folders."""
 
-    if list(item.roots) != root_identity(pair):
+    if list(item.roots) != root_identity(pair, fresh=True):
         raise RuntimeError(
             f"The folders of [{item.pair}] changed since the deletion was planned. Nothing was changed; "
             "sync again and review it again."
@@ -4070,6 +4374,13 @@ def goes_through_a_link(base: Path, rel_path: str) -> bool:
         if path.is_symlink():
             return True
     return False
+
+
+def ensure_no_link(base: Path, rel_path: str) -> None:
+    """Raise RuntimeError when rel_path or any parent under base is a symbolic link."""
+
+    if goes_through_a_link(base, rel_path):
+        raise RuntimeError(SYMLINK_ERROR_MESSAGE)
 
 
 def apply_approved_deletions(
@@ -4191,9 +4502,9 @@ def acquire_lock(wait_seconds: float = 0):
     """Return the held lock file, or None when another sync is still running
     after wait_seconds."""
 
-    config = require_config()
-    config.state_dir.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(config.lock_file, "a+", encoding="utf-8")
+    target = require_config().lock_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(target, "a+", encoding="utf-8")
     deadline = time.monotonic() + wait_seconds
     while True:
         try:
@@ -4431,19 +4742,31 @@ def apply_name_resolution(pair: SyncPair, conflict: dict, keep: str) -> list[str
     Returns the paths whose baseline must be refreshed.
     """
 
+    if conflict.get("reason") == CASE_COLLISION_REASON or conflict.get("related_files"):
+        raise ValueError("Rename or remove one of the colliding files so each has its own name")
     if keep not in {"local", "onedrive"}:
         raise ValueError(f"Invalid direction: {keep}. Use 'local' or 'onedrive'.")
     names = {"local": conflict["file"], "onedrive": conflict["related_file"]}
     other = other_side(keep)
     kept_rel, other_rel = names[keep], names[other]
-    source = side_dir(pair, keep) / kept_rel
-    target = side_dir(pair, other) / other_rel
+    keep_base, other_base = side_dir(pair, keep), side_dir(pair, other)
+    ensure_no_link(keep_base, kept_rel)
+    ensure_no_link(other_base, other_rel)
+    ensure_no_link(other_base, kept_rel)
+    source = keep_base / kept_rel
+    target = other_base / other_rel
     if not source.is_file() or not target.is_file():
         raise RuntimeError(f"File missing for [{pair.name}] {kept_rel}")
-    keep_version(pair, other, other_rel, move=False)
-    shutil.copy2(source, target)
-    match_name_case(side_dir(pair, other), kept_rel, exact=True)
-    final = side_dir(pair, other) / kept_rel
+    if not copy_file(
+        keep_base,
+        other_base,
+        other_rel,
+        src_rel_path=kept_rel,
+        keep_old=lambda: keep_version(pair, other, other_rel, move=False),
+    ):
+        raise RuntimeError(f"Resolution failed for [{pair.name}] {kept_rel}")
+    match_name_case(other_base, kept_rel, exact=True)
+    final = other_base / kept_rel
     if final.name not in os.listdir(final.parent) or md5_file(final) != md5_file(source):
         raise RuntimeError(f"Resolution verification failed for [{pair.name}] {kept_rel}")
     return [kept_rel, other_rel]
@@ -4467,9 +4790,12 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
                 raise ValueError("Conflict is no longer open")
             pair = get_pair_by_name(decision["pair"])
             expected = decision.get("expected")  # the versions an AI answer or merge was made for
-            if expected and any(
-                checksum_or_none(path) != expected.get(side)
-                for side, path in conflict_paths(pair, decision["file"]).items()
+            if expected is not None and (
+                not isinstance(expected, dict)
+                or any(
+                    checksum_or_none(path) != expected.get(side)
+                    for side, path in conflict_paths(pair, decision["file"]).items()
+                )
             ):
                 raise ValueError("The file changed since this choice was made; review it again")
             both_versions = has_both_versions(pair, conflict)
@@ -4511,6 +4837,7 @@ GENERATED_DIR_NAMES = {
     "logs", "cache", ".cache", "__pycache__", "node_modules", "DerivedData", ".next", "coverage",
 }
 NAME_CONFLICT_REASON = "Name differs by case or Unicode normalization"
+CASE_COLLISION_REASON = "Two files differ only by case or Unicode normalization and cannot share a folder"
 CHOICES = ("local", "onedrive", "merged")
 
 
@@ -4566,17 +4893,174 @@ def pair_roots(pair: SyncPair) -> list[str]:
     return roots
 
 
-def root_identity(pair: SyncPair) -> list[str]:
-    """pair_roots plus the folders' file numbers: a baseline or a deletion plan is only valid for
-    these, so a folder replaced at the same path (or by a link elsewhere) is another folder."""
+DATA_VOLUME_MOUNT = Path("/System/Volumes/Data")
+CLOUD_STORAGE_ROOTS = (
+    Path.home() / "Library" / "CloudStorage",
+    Path.home() / "Library" / "Mobile Documents",
+)
+PERSISTENT_INODE_FS_TYPES = ("apfs", "hfs")
+# Full path: the app starts the engine with a PATH that leaves out /usr/sbin.
+DISKUTIL = "/usr/sbin/diskutil"
+_VOLUME_INFO_CACHE: dict[tuple[str, int], tuple[str, str]] = {}
 
-    numbers = []
-    for folder in (pair.local_dir, pair.onedrive_dir):
+
+def mountpoint_of(path: Path) -> Path:
+    """Return the mount point of the volume holding a resolved path.
+
+    On macOS, folders under /Users and /private live on /System/Volumes/Data via
+    firmlinks while os.path.ismount walks up to the sealed system snapshot at /.
+    Mapping those to /System/Volumes/Data yields the stable Data volume UUID
+    rather than the snapshot UUID that changes on every macOS update.
+    """
+
+    current = path
+    while current != current.parent and not os.path.ismount(current):
+        current = current.parent
+    if DATA_VOLUME_MOUNT.is_dir():
         try:
-            numbers.append(str(Path(folder).stat().st_ino))
+            path_dev = path.stat().st_dev
+            data_dev = DATA_VOLUME_MOUNT.stat().st_dev
+            if path_dev == data_dev and (
+                current == Path("/") or data_dev != Path("/").stat().st_dev
+            ):
+                return DATA_VOLUME_MOUNT
+        except OSError:
+            pass
+    return current
+
+
+def is_cloud_storage_path(resolved: Path) -> bool:
+    for root in CLOUD_STORAGE_ROOTS:
+        try:
+            root_resolved = root.resolve()
         except (OSError, RuntimeError):
-            numbers.append("")
-    return pair_roots(pair) + numbers
+            root_resolved = root
+        if resolved == root_resolved or root_resolved in resolved.parents:
+            return True
+    return False
+
+
+def volume_info(mountpoint: Path, *, fresh: bool = False) -> tuple[str, str]:
+    """Return (VolumeUUID, lowercase FilesystemType) for a mounted disk volume via diskutil.
+
+    Returns ("", "") for network, FUSE, FileProvider, sealed APFS snapshot, or unavailable
+    mounts. Only successful diskutil lookups are cached per (mountpoint, st_dev); a failed
+    diskutil call (timeout, busy after wake, non-zero exit) is never cached.
+    """
+
+    try:
+        dev = mountpoint.stat().st_dev
+    except OSError:
+        return "", ""
+    key = (str(mountpoint), dev)
+    if not fresh or mountpoint in (Path("/"), DATA_VOLUME_MOUNT):
+        cached = _VOLUME_INFO_CACHE.get(key)
+        if cached is not None:
+            return cached
+    try:
+        proc = subprocess.run(
+            [DISKUTIL, "info", "-plist", str(mountpoint)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return "", ""
+        data = plistlib.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError):
+        return "", ""
+    if data.get("APFSSnapshot") or data.get("APFSSnapshotName"):
+        return "", ""
+    info = (str(data.get("VolumeUUID") or ""), str(data.get("FilesystemType") or "").lower())
+    _VOLUME_INFO_CACHE[key] = info
+    return info
+
+
+def folder_identity_token(folder: Path, *, fresh: bool = False) -> str:
+    """Persistent identity token for a folder: volume UUID, plus inode on local APFS/HFS+ subfolders.
+
+    Network/FUSE/FileProvider mounts have no VolumeUUID and ephemeral inodes, so they return ""
+    (falling back to the resolved path in pair_roots). Volume roots return their VolumeUUID alone,
+    so a different drive at /Volumes/X is detected even though both roots have inode 2.
+    """
+
+    try:
+        resolved = Path(folder).resolve()
+        st = resolved.stat()
+    except (OSError, RuntimeError):
+        return ""
+    mountpoint = mountpoint_of(resolved)
+    vol_uuid, fs_type = volume_info(mountpoint, fresh=fresh)
+    if not vol_uuid:
+        return ""
+    if resolved != mountpoint and fs_type in PERSISTENT_INODE_FS_TYPES and not is_cloud_storage_path(resolved):
+        return f"{vol_uuid}:{st.st_ino}"
+    return vol_uuid
+
+
+def root_identity(pair: SyncPair, *, fresh: bool = False) -> list[str]:
+    """pair_roots plus each folder's persistent identity token: a baseline or a deletion plan is
+    only valid for these, so a folder or drive replaced at the same path is another folder."""
+
+    tokens = [folder_identity_token(folder, fresh=fresh) for folder in (pair.local_dir, pair.onedrive_dir)]
+    return pair_roots(pair) + tokens
+
+
+def is_legacy_root_token(token: str) -> bool:
+    """True for commit 811337f plain st_ino tokens (all ASCII digits, no volume UUID)."""
+
+    return bool(token) and token.isdigit()
+
+
+def roots_match(
+    expected: list[str] | tuple[str, ...] | None,
+    actual: list[str] | tuple[str, ...],
+) -> bool:
+    """True when two root_identity lists refer to the same pair folders.
+
+    Migrates older saved formats (no roots, 2-element resolved paths, and plain st_ino
+    tokens) by comparing only what both formats share. An empty
+    token (failed diskutil call or mount without VolumeUUID) falls back to the resolved path.
+    """
+
+    if not expected:
+        return True
+    if len(expected) < 2 or len(actual) < 2:
+        return list(expected) == list(actual)
+    if list(expected[:2]) != list(actual[:2]):
+        return False
+    if len(expected) < 4 or len(actual) < 4:
+        return True
+    for exp_tok, act_tok in zip(expected[2:4], actual[2:4]):
+        if exp_tok == act_tok:
+            continue
+        if is_legacy_root_token(exp_tok) or is_legacy_root_token(act_tok):
+            continue
+        if not exp_tok or not act_tok:
+            continue
+        return False
+    return True
+
+
+def merge_root_identity(
+    saved: list[str] | tuple[str, ...] | None,
+    current: list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    """Stamp current root identity tokens while keeping saved tokens when diskutil failed."""
+
+    if not current:
+        return list(saved or ())
+    merged = list(current)
+    if (
+        saved
+        and len(saved) >= 4
+        and len(merged) >= 4
+        and list(saved[:2]) == merged[:2]
+    ):
+        for index in (2, 3):
+            if not merged[index] and saved[index]:
+                merged[index] = saved[index]
+    return merged
 
 
 def decision_entry(pair: SyncPair, conflict: dict, keep: str) -> dict:
@@ -4634,7 +5118,7 @@ def is_a_choice(decision: dict) -> bool:
     return (
         decision.get("keep") in CHOICES
         and "deleted" not in reason.casefold()
-        and reason != NAME_CONFLICT_REASON
+        and reason not in (NAME_CONFLICT_REASON, CASE_COLLISION_REASON)
     )
 
 
@@ -5154,14 +5638,37 @@ def validate_config_payload(payload: dict) -> list[str]:
     return errors
 
 
-def save_config_payload(payload: dict, path: Path | None = None) -> list[str]:
-    """Validate and save settings from the app, keeping fields it does not know."""
+CONFIG_VERSION_FIELD = "_config_version"
 
-    errors = validate_config_payload(payload)
+
+def config_version(path: Path) -> str:
+    """Content digest of the config file, or "" when it does not exist yet."""
+
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def save_config_payload(payload: dict, path: Path | None = None) -> list[str]:
+    """Validate and save settings from the app, keeping fields it does not know.
+
+    Optional keys sent as None (JSON null) are removed from the saved config.
+    """
+
+    path = path or default_config_path()
+    clean = dict(payload)
+    expected_version = clean.pop(CONFIG_VERSION_FIELD, None)
+    if expected_version is not None and expected_version != config_version(path):
+        return ["Settings changed since they were loaded. Reload them and try again."]
+    errors = validate_config_payload(clean)
     if errors:
         return errors
-    path = path or default_config_path()
-    merged = {**read_config_payload(path), **payload}
+    merged = {**read_config_payload(path), **clean}
+    for key, value in clean.items():
+        if value is None:
+            merged.pop(key, None)
+    merged.pop(CONFIG_VERSION_FIELD, None)
     atomic_write_json(path, merged)
     return []
 
@@ -5221,11 +5728,15 @@ def run_app_command(args: argparse.Namespace) -> int | None:
     """Handle the JSON commands used by the app; None when none was requested."""
 
     if args.get_config:
-        print_json(read_config_payload(Path(args.config) if args.config else None))
+        path = Path(args.config) if args.config else default_config_path()
+        payload = read_config_payload(path)
+        payload[CONFIG_VERSION_FIELD] = config_version(path)
+        print_json(payload)
         return 0
     if args.set_config:
+        path = Path(args.config) if args.config else default_config_path()
         payload = json.loads(Path(args.set_config).read_text(encoding="utf-8"))
-        errors = save_config_payload(payload, Path(args.config) if args.config else None)
+        errors = save_config_payload(payload, path)
         print_json({"errors": errors})
         return 0 if not errors else 2
 

@@ -160,12 +160,16 @@ struct PreviewAction: Decodable, Hashable {
     let action: String
     let from: String?
     let held: Bool?
+    let roots: [String]?
+    let expected: SeenVersions?
 }
 
 struct PreviewConflict: Decodable, Hashable {
     let pair: String
     let file: String
     let reason: String
+    let roots: [String]?
+    let expected: SeenVersions?
 }
 
 struct SkippedPair: Decodable, Hashable {
@@ -185,6 +189,8 @@ struct PreviewOverride: Encodable, Hashable {
     let pair: String
     let file: String
     let action: String
+    var roots: [String]? = nil
+    var expected: SeenVersions? = nil
 }
 
 struct EngineNotification: Decodable {
@@ -235,9 +241,14 @@ struct ConflictDecision: Encodable {
 }
 
 /// Checksums of both whole files as they were read.
-struct SeenVersions: Encodable, Equatable {
+struct SeenVersions: Codable, Hashable {
     let local: String?
     let onedrive: String?
+
+    init(local: String?, onedrive: String?) {
+        self.local = local
+        self.onedrive = onedrive
+    }
 
     init(_ texts: ConflictTexts) {
         local = texts.localChecksum
@@ -420,6 +431,6 @@ struct Engine {
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted]).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         let result = try await decode(BatchResult.self, ["--set-config", file.path])
-        return result.errors ?? []
+        return result.errors ?? (result.error.map { [$0] } ?? [])
     }
 }
