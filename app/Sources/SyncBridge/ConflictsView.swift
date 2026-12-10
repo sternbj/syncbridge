@@ -8,8 +8,8 @@ struct ConflictsView: View {
     @State private var decisions: [Conflict.ID: String] = [:]
     @State private var result: String?
     @State private var mergedTexts: [Conflict.ID: String] = [:]
-    /// The choice taken over from the AI (or a merge) and the versions it was made for.
-    @State private var seen: [Conflict.ID: (keep: String, versions: SeenVersions)] = [:]
+    /// The versions an AI answer or merge taken over was made for (none for choices made by hand).
+    @State private var seen: [Conflict.ID: SeenVersions] = [:]
     @State private var aiAnswers: [Conflict.ID: String] = [:]
     /// AI answers with the conflict as it was when asked; shown only while it is unchanged.
     @State private var aiViews: [Conflict.ID: (asked: Conflict, texts: ConflictTexts, decision: AIDecision)] = [:]
@@ -42,8 +42,7 @@ struct ConflictsView: View {
         .sheet(item: $proposal) { proposal in
             MergeReviewView(proposal: proposal) { text in
                 mergedTexts[proposal.id] = text
-                decisions[proposal.id] = "merged"
-                seen[proposal.id] = ("merged", proposal.seen)
+                choose(proposal.id, "merged", seen: proposal.seen)
                 self.proposal = nil
             } onCancel: {
                 self.proposal = nil
@@ -87,7 +86,7 @@ struct ConflictsView: View {
                     .help("Where a file was deleted on one side and edited on the other, deletes it on the other side too. The removed file is kept as set under Deletions & Versions.")
                 Button("Keep Local") { decideAll { $0.local != nil ? "local" : nil } }
                 Button("Keep Cloud or Drive") { decideAll { $0.onedrive != nil ? "onedrive" : nil } }
-                Button("Clear") { decisions.removeAll() }
+                Button("Clear") { decisions.removeAll(); seen.removeAll() }
                     .disabled(decisions.isEmpty)
             }
             .fixedSize()
@@ -102,7 +101,7 @@ struct ConflictsView: View {
 
     private func decideAll(_ rule: (Conflict) -> String?) {
         for conflict in model.conflicts {
-            if let keep = rule(conflict) { decisions[conflict.id] = keep }
+            if let keep = rule(conflict) { choose(conflict.id, keep) }
         }
     }
 
@@ -153,7 +152,7 @@ struct ConflictsView: View {
                         if mergedTexts[conflict.id] != nil {
                             Button(conflict.keepTitle("merged")) { decide(conflict, "merged") }
                         }
-                        Button("Skip") { decisions[conflict.id] = nil; selectNext(after: conflict) }
+                        Button("Skip") { choose(conflict.id, nil); selectNext(after: conflict) }
                     }
                     aiSection(conflict)
                     if conflict.isText, !conflict.diffPreview.isEmpty {
@@ -287,8 +286,7 @@ struct ConflictsView: View {
             aiAnswers[conflict.id] = "The file changed since the AI read it. Ask again."
             return
         }
-        decide(conflict, answer.decision.keep)
-        seen[conflict.id] = (answer.decision.keep, SeenVersions(answer.texts))
+        decide(conflict, answer.decision.keep, seen: SeenVersions(answer.texts))
     }
 
     private func proposeMerge(_ conflict: Conflict) async {
@@ -323,8 +321,15 @@ struct ConflictsView: View {
         }
     }
 
-    private func decide(_ conflict: Conflict, _ keep: String) {
-        decisions[conflict.id] = keep
+    /// Sets the decision for a conflict; `seen` only for an AI answer or merge, so a choice made
+    /// by hand afterwards is never tied to the versions the AI saw.
+    private func choose(_ id: Conflict.ID, _ keep: String?, seen versions: SeenVersions? = nil) {
+        decisions[id] = keep
+        seen[id] = keep == nil ? nil : versions
+    }
+
+    private func decide(_ conflict: Conflict, _ keep: String, seen versions: SeenVersions? = nil) {
+        choose(conflict.id, keep, seen: versions)
         selectNext(after: conflict)
     }
 
@@ -349,7 +354,7 @@ struct ConflictsView: View {
                     decisions[conflict.id].map { keep in
                         ConflictDecision(pair: conflict.pair, file: conflict.file, keep: keep,
                                          mergedText: keep == "merged" ? mergedTexts[conflict.id] : nil,
-                                         expected: seen[conflict.id].flatMap { $0.keep == keep ? $0.versions : nil })
+                                         expected: seen[conflict.id])
                     }
                 }
                 Task {
