@@ -123,6 +123,9 @@ struct ConflictTexts: Decodable {
     let localText: String?
     let onedriveText: String?
     let truncated: Bool
+    /// Of the whole files, also when the texts are cut.
+    let localChecksum: String?
+    let onedriveChecksum: String?
     let mergeable: Bool
     let analysis: ConflictAnalysis
     let names: SideNames?
@@ -196,8 +199,9 @@ struct RuleSuggestion: Decodable, Identifiable, Hashable {
     let id: String
     /// "folder_rule" (`rule` is e.g. "keep_local") or "exclude" (stop syncing the folder).
     let kind: String
-    /// The pair the suggestion learned from; the rule only applies there.
+    /// The pair the suggestion learned from; the rule only applies there, while it has these folders.
     let pair: String
+    let roots: [String]?
     let pattern: String
     let rule: String
     let title: String
@@ -219,10 +223,23 @@ struct ConflictDecision: Encodable {
     /// "local", "onedrive" or "merged" (then `mergedText` is written to both sides).
     let keep: String
     var mergedText: String? = nil
+    /// The versions an AI answer or merge was made for; the engine refuses it if they changed.
+    var expected: SeenVersions? = nil
 
     enum CodingKeys: String, CodingKey {
-        case pair, file, keep
+        case pair, file, keep, expected
         case mergedText = "merged_text"
+    }
+}
+
+/// Checksums of both whole files as they were read.
+struct SeenVersions: Encodable, Equatable {
+    let local: String?
+    let onedrive: String?
+
+    init(_ texts: ConflictTexts) {
+        local = texts.localChecksum
+        onedrive = texts.onedriveChecksum
     }
 }
 

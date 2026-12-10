@@ -8,6 +8,8 @@ struct ConflictsView: View {
     @State private var decisions: [Conflict.ID: String] = [:]
     @State private var result: String?
     @State private var mergedTexts: [Conflict.ID: String] = [:]
+    /// The choice taken over from the AI (or a merge) and the versions it was made for.
+    @State private var seen: [Conflict.ID: (keep: String, versions: SeenVersions)] = [:]
     @State private var aiAnswers: [Conflict.ID: String] = [:]
     /// AI answers with the conflict as it was when asked; shown only while it is unchanged.
     @State private var aiViews: [Conflict.ID: (asked: Conflict, texts: ConflictTexts, decision: AIDecision)] = [:]
@@ -41,6 +43,7 @@ struct ConflictsView: View {
             MergeReviewView(proposal: proposal) { text in
                 mergedTexts[proposal.id] = text
                 decisions[proposal.id] = "merged"
+                seen[proposal.id] = ("merged", proposal.seen)
                 self.proposal = nil
             } onCancel: {
                 self.proposal = nil
@@ -285,6 +288,7 @@ struct ConflictsView: View {
             return
         }
         decide(conflict, answer.decision.keep)
+        seen[conflict.id] = (answer.decision.keep, SeenVersions(answer.texts))
     }
 
     private func proposeMerge(_ conflict: Conflict) async {
@@ -297,7 +301,7 @@ struct ConflictsView: View {
                 return
             }
             let merged = try await AIAssistant().merge(texts)
-            proposal = MergeProposal(id: conflict.id, file: conflict.file, sides: texts.sides,
+            proposal = MergeProposal(id: conflict.id, file: conflict.file, sides: texts.sides, seen: SeenVersions(texts),
                                      local: texts.localText ?? "", onedrive: texts.onedriveText ?? "", merged: merged)
         } catch {
             aiAnswers[conflict.id] = "AI merge failed: \(error.localizedDescription)"
@@ -342,9 +346,10 @@ struct ConflictsView: View {
             if model.isWorking { ProgressView().controlSize(.small) }
             Button("Apply \(decisions.count) Decision(s)") {
                 let batch = model.conflicts.compactMap { conflict in
-                    decisions[conflict.id].map {
-                        ConflictDecision(pair: conflict.pair, file: conflict.file, keep: $0,
-                                         mergedText: $0 == "merged" ? mergedTexts[conflict.id] : nil)
+                    decisions[conflict.id].map { keep in
+                        ConflictDecision(pair: conflict.pair, file: conflict.file, keep: keep,
+                                         mergedText: keep == "merged" ? mergedTexts[conflict.id] : nil,
+                                         expected: seen[conflict.id].flatMap { $0.keep == keep ? $0.versions : nil })
                     }
                 }
                 Task {
@@ -407,6 +412,7 @@ struct MergeProposal: Identifiable {
     let id: Conflict.ID
     let file: String
     let sides: SideNames
+    let seen: SeenVersions
     let local: String
     let onedrive: String
     let merged: String

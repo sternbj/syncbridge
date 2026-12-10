@@ -219,6 +219,7 @@ class FolderRule:
     pattern: str
     rule: str
     pair: str = ""  # empty: the rule applies in every pair
+    roots: tuple[str, ...] = ()  # set for a learned rule: only while the pair has these folders
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,7 @@ class PendingDeletion:
     file: str
     expected_hash: str | None = None
     expected_signature: str | None = None
+    roots: tuple[str, ...] = ()  # the pair's folders when the deletion was planned
 
     @property
     def identity(self) -> tuple[str, str, str]:
@@ -507,7 +509,7 @@ def load_config(config_path: str | None = None) -> AppConfig:
         versioning_min_count=int(raw.get("versioning_min_count", 0)),
         run_after_sync=str(raw.get("run_after_sync", "")),
         folder_rules=tuple(
-            FolderRule(entry["pattern"].strip(), entry["rule"], entry.get("pair", ""))
+            FolderRule(entry["pattern"].strip(), entry["rule"], entry.get("pair", ""), tuple(entry.get("roots", ())))
             for entry in raw.get("folder_rules", [])
         ),
         author_priority=tuple(name.strip() for name in raw.get("author_priority", [])),
@@ -539,6 +541,9 @@ def rule_config_errors(raw: dict) -> list[str]:
             errors.append(f"folder_rules {index}: rule must be one of {', '.join(FOLDER_RULES)}")
         if not isinstance(pair, str) or (pair and pair not in pair_names):
             errors.append(f"folder_rules {index}: pair {pair} is not one of your pairs")
+        roots = entry.get("roots", []) if isinstance(entry, dict) else []
+        if not (isinstance(roots, list) and len(roots) in (0, 2) and all(isinstance(root, str) for root in roots)):
+            errors.append(f"folder_rules {index}: roots must be the pair's two folders")
     authors = raw.get("author_priority", [])
     if not isinstance(authors, list) or not all(isinstance(name, str) and name.strip() for name in authors):
         errors.append("author_priority must be a list of names, none empty")
@@ -906,6 +911,18 @@ def log_msg(message: str, verbose: bool = False) -> None:
         print(line)
 
 
+def copy_with_checksum(src: Path, dst: Path) -> str:
+    """Copy content and metadata like shutil.copy2, and return the checksum of what was written."""
+
+    h = hashlib.md5()
+    with open(src, "rb") as reader, open(dst, "wb") as writer:
+        for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+            h.update(chunk)
+            writer.write(chunk)
+    shutil.copystat(src, dst)
+    return h.hexdigest()
+
+
 def copy_file(
     src_base: Path,
     dst_base: Path,
@@ -929,8 +946,7 @@ def copy_file(
     temporary = dst.with_name(f".{dst.name}{TEMP_COPY_SUFFIX}")
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(src), str(temporary))
-        written = md5_file(temporary) if on_written else None
+        written = copy_with_checksum(src, temporary)
         if keep_old and dst.exists():
             keep_old()
         os.replace(temporary, dst)
@@ -1683,7 +1699,7 @@ def json_data(path: Path) -> tuple | None:
         return typed(json.loads(
             path.read_bytes().decode("utf-8-sig"), object_pairs_hook=without_repeated_keys, parse_float=Decimal
         ))
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, ArithmeticError):  # e.g. a number Decimal can't hold
         return None
 
 
@@ -1855,6 +1871,13 @@ def conflict_text(path: Path, max_chars: int) -> tuple[str | None, bool]:
     return text[:max_chars] + "\n[… shortened]", True
 
 
+def checksum_or_none(path: Path) -> str | None:
+    try:
+        return md5_file(path)
+    except OSError:
+        return None
+
+
 def conflict_texts_payload(pair_name: str, rel_path: str, max_chars: int = 20000) -> dict:
     pair = get_pair_by_name(pair_name)
     local_text, local_cut = conflict_text(pair.local_dir / rel_path, max_chars)
@@ -1865,6 +1888,9 @@ def conflict_texts_payload(pair_name: str, rel_path: str, max_chars: int = 20000
         "local_text": local_text,
         "onedrive_text": onedrive_text,
         "truncated": local_cut or onedrive_cut,
+        # The whole files: an answer about cut texts must not survive an edit after the cut.
+        "local_checksum": checksum_or_none(pair.local_dir / rel_path),
+        "onedrive_checksum": checksum_or_none(pair.onedrive_dir / rel_path),
         "mergeable": is_text_file(rel_path) and local_text is not None and onedrive_text is not None,
         "analysis": analyze_conflict(pair, rel_path),
         "names": side_names(pair),
@@ -2406,11 +2432,19 @@ def rule_decision(pair: SyncPair, conflict: dict, rule: str) -> str | None:
     return rule if kept is not None else None
 
 
-def folder_rule_for(rel_path: str, pair_name: str) -> str | None:
-    """The first folder rule of this pair (or of all pairs) whose pattern matches the path."""
+def folder_rule_for(rel_path: str, pair: SyncPair) -> str | None:
+    """The first folder rule of this pair (or of all pairs) whose pattern matches the path.
+
+    A learned rule keeps the pair's folders it was learned for; after the pair is pointed at
+    other folders it no longer applies.
+    """
 
     for folder_rule in require_config().folder_rules:
-        if folder_rule.pair in ("", pair_name) and rel_path_matches_pattern(rel_path, folder_rule.pattern):
+        if (
+            folder_rule.pair in ("", pair.name)
+            and (not folder_rule.roots or list(folder_rule.roots) == pair_roots(pair))
+            and rel_path_matches_pattern(rel_path, folder_rule.pattern)
+        ):
             return folder_rule.rule
     return None
 
@@ -2421,7 +2455,7 @@ def protect_deletions(pair: SyncPair, actions: list[tuple[str, str]]) -> list[tu
     restore = {"delete_local": "copy_local_to_onedrive", "delete_onedrive": "copy_onedrive_to_local"}
     return [
         (restore[action], rel_path)
-        if action in restore and folder_rule_for(rel_path, pair.name) == "protect"
+        if action in restore and folder_rule_for(rel_path, pair) == "protect"
         else (action, rel_path)
         for action, rel_path in actions
     ]
@@ -2456,7 +2490,7 @@ def fixed_rule_decision(pair: SyncPair, conflict: dict) -> tuple[str | None, str
     if conflict.get("related_file"):
         return None, ""
     rel_path = conflict["file"]
-    rule = folder_rule_for(rel_path, pair.name)
+    rule = folder_rule_for(rel_path, pair)
     local, onedrive, newer = conflict_versions(pair, rel_path)
     if rule == "protect" and (local is None) != (onedrive is None):
         return ("local" if local else "onedrive"), "protect"
@@ -2882,6 +2916,7 @@ def sync_pair(
         resolved_actions, conflicts = resolve_conflicts_for_run(
             pair, conflicts, interactive, verbose, dry_run, decided
         )
+        decided = still_choices(pair, decided)
         resolved_onedrive, resolved_local, resolved_failed = run_copy_actions(
             pair, resolved_actions, verbose, dry_run, written=written
         )
@@ -3017,6 +3052,7 @@ def sync_pair(
             failed_paths.update({source_path, destination_path})
 
     written: dict[str, str] = {}
+    decided = still_choices(pair, decided)
     to_onedrive_files, to_local_files, copy_failed = run_copy_actions(
         pair, copy_actions, verbose, dry_run, written=written
     )
@@ -3478,6 +3514,7 @@ def save_pending_deletion_snapshot(pending: list[PendingDeletion]) -> None:
                     "file": item.file,
                     "expected_hash": item.expected_hash,
                     "expected_signature": item.expected_signature,
+                    "roots": list(item.roots),
                 }
                 for item in sorted(pending, key=lambda item: item.identity)
             ],
@@ -3508,6 +3545,7 @@ def load_pending_deletion_snapshot() -> list[PendingDeletion] | None:
                 file=entry["file"],
                 expected_hash=entry.get("expected_hash"),
                 expected_signature=entry.get("expected_signature"),
+                roots=tuple(entry.get("roots") or ()),
             )
         )
     pending.sort(key=lambda item: item.identity)
@@ -3539,6 +3577,7 @@ def save_pending_deletions_from_results(
                     expected_signature=pair_state.get(
                         f"{state_side}_signatures", {}
                     ).get(rel_path),
+                    roots=tuple(pair_roots(result["pair"])),
                 )
             )
     save_pending_deletion_snapshot(pending)
@@ -3585,6 +3624,7 @@ def plan_pending_deletions(
                     file=rel_path,
                     expected_hash=previous.get(state_side, {}).get(rel_path),
                     expected_signature=previous.get(signature_side, {}).get(rel_path),
+                    roots=tuple(pair_roots(pair)),
                 )
             )
 
@@ -3885,6 +3925,8 @@ def restore_pending_deletions(
     if not selected:
         return [], []
     approved, snapshot = load_selected_pending(selected)
+    for item in approved:
+        check_planned_folders(item, get_pair_by_name(item.pair))
     pair_states = (load_state() or {"pairs": {}}).get("pairs", {})
     restored: list[PendingDeletion] = []
     failed: list[PendingDeletion] = []
@@ -3909,6 +3951,28 @@ def restore_pending_deletions(
     return restored, failed
 
 
+def check_planned_folders(item: PendingDeletion, pair: SyncPair) -> None:
+    """Refuse a planned deletion or restore once the pair points at other folders."""
+
+    if list(item.roots) != pair_roots(pair):
+        raise RuntimeError(
+            f"The folders of [{item.pair}] changed since the deletion was planned. Nothing was changed; "
+            "sync again and review it again."
+        )
+
+
+def goes_through_a_link(base: Path, rel_path: str) -> bool:
+    """True when a folder or the file on the way from base to rel_path is a symbolic link
+    (the scan never follows one, so nothing behind it belongs to the pair)."""
+
+    path = base
+    for part in PurePosixPath(rel_path).parts:
+        path = path / part
+        if path.is_symlink():
+            return True
+    return False
+
+
 def apply_approved_deletions(
     selected: list[PendingDeletion],
     *,
@@ -3927,10 +3991,15 @@ def apply_approved_deletions(
     validated: list[tuple[PendingDeletion, Path]] = []
     for item in approved:
         pair = get_pair_by_name(item.pair)
+        check_planned_folders(item, pair)
         target, counterpart = pending_deletion_paths(item)
         if is_left_out(item.file, pair) or (target.exists() and pair.filter.excludes_file(target.stat())):
             raise RuntimeError(
                 f"[{item.pair}] {item.file} is excluded from syncing now. Nothing was deleted."
+            )
+        if goes_through_a_link(side_dir(pair, "onedrive" if item.action == "delete_onedrive" else "local"), item.file):
+            raise RuntimeError(
+                f"[{item.pair}] {item.file} is now behind a linked folder. Nothing was deleted."
             )
         if counterpart.exists() or not target.exists():
             raise RuntimeError(
@@ -4276,7 +4345,7 @@ def apply_name_resolution(pair: SyncPair, conflict: dict, keep: str) -> list[str
     shutil.copy2(source, target)
     match_name_case(side_dir(pair, other), kept_rel, exact=True)
     final = side_dir(pair, other) / kept_rel
-    if kept_rel not in os.listdir(final.parent) or md5_file(final) != md5_file(source):
+    if final.name not in os.listdir(final.parent) or md5_file(final) != md5_file(source):
         raise RuntimeError(f"Resolution verification failed for [{pair.name}] {kept_rel}")
     return [kept_rel, other_rel]
 
@@ -4298,6 +4367,12 @@ def resolve_conflicts_batch(decisions: list[dict]) -> dict:
             if conflict is None:
                 raise ValueError("Conflict is no longer open")
             pair = get_pair_by_name(decision["pair"])
+            expected = decision.get("expected")  # the versions an AI answer or merge was made for
+            if expected and any(
+                checksum_or_none(path) != expected.get(side)
+                for side, path in conflict_paths(pair, decision["file"]).items()
+            ):
+                raise ValueError("The file changed since this choice was made; review it again")
             both_versions = has_both_versions(pair, conflict)
             if decision["keep"] == "merged":
                 if conflict.get("related_file"):
@@ -4403,6 +4478,13 @@ def record_decisions(entries: list[dict]) -> None:
         return
     history = (load_decisions() + entries)[-DECISION_HISTORY_LIMIT:]
     atomic_write_json(decisions_file(), {"decisions": history})
+
+
+def still_choices(pair: SyncPair, decided: list[dict]) -> list[dict]:
+    """The dialog answers whose two versions still exist right before the copy; a side deleted
+    while later questions were open turns the copy into a restore, not a choice."""
+
+    return [entry for entry in decided if has_both_versions(pair, entry)]
 
 
 def record_copied_decisions(decided: list[dict], written: dict[str, str]) -> None:
@@ -4516,7 +4598,7 @@ def has_padded_name(folder: str) -> bool:
 def would_keep(pair: SyncPair, conflict: dict, side: str) -> bool:
     """True when a keep rule for side, added after the existing rules, would close this conflict."""
 
-    if conflict.get("related_file") or folder_rule_for(conflict["file"], pair.name) is not None:
+    if conflict.get("related_file") or folder_rule_for(conflict["file"], pair) is not None:
         return False
     return conflict_paths(pair, conflict["file"])[side].exists()
 
@@ -4524,7 +4606,7 @@ def would_keep(pair: SyncPair, conflict: dict, side: str) -> bool:
 def rule_suggestion(kind: str, pair: SyncPair, pattern: str, rule: str, title: str, detail: str, **counts) -> dict:
     roots = "|".join(pair_roots(pair))
     identity = hashlib.sha1(f"{kind}|{pair.name}|{roots}|{pattern}|{rule}".encode()).hexdigest()[:12]
-    return {"id": identity, "kind": kind, "pair": pair.name, "pattern": pattern, "rule": rule,
+    return {"id": identity, "kind": kind, "pair": pair.name, "roots": pair_roots(pair), "pattern": pattern, "rule": rule,
             "title": title, "detail": detail, **counts}
 
 
@@ -4551,7 +4633,7 @@ def suggest_rules() -> list[dict]:
             if (
                 has_padded_name(folder)
                 or is_excluded_folder(pair.filter, folder)
-                or folder_rule_for(folder + "/", pair.name) is not None
+                or folder_rule_for(folder + "/", pair) is not None
             ):
                 continue
             pattern = glob.escape(folder) + "/**"
@@ -4643,7 +4725,8 @@ def approve_rule_suggestion(suggestion_id: str) -> dict:
         return {"errors": ["This suggestion no longer fits your decisions; it was not added."]}
     payload = read_config_payload(config.config_path)
     if suggestion["kind"] == "folder_rule":
-        entry = {"pattern": suggestion["pattern"], "rule": suggestion["rule"], "pair": suggestion["pair"]}
+        entry = {"pattern": suggestion["pattern"], "rule": suggestion["rule"], "pair": suggestion["pair"],
+                 "roots": suggestion["roots"]}
         payload["folder_rules"] = list(payload.get("folder_rules", [])) + [entry]
     else:
         pair_entry = next(

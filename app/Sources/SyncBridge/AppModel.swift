@@ -316,8 +316,8 @@ final class AppModel: ObservableObject {
     /// True when both versions still read exactly as the AI saw them.
     func isUnchanged(_ conflict: Conflict, since texts: ConflictTexts) async -> Bool {
         guard let now = try? await loadConflictTexts(conflict) else { return false }
-        return now.localText == texts.localText && now.onedriveText == texts.onedriveText
-            && now.truncated == texts.truncated
+        return now.localChecksum == texts.localChecksum && now.onedriveChecksum == texts.onedriveChecksum
+            && now.localText == texts.localText && now.onedriveText == texts.onedriveText
     }
 
     // MARK: Rule suggestions

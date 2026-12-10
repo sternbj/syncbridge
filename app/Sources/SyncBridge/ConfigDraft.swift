@@ -102,7 +102,11 @@ struct ConfigDraft {
         var pattern: String
         var rule: String
         /// Empty: the rule applies in every pair.
-        var pair = ""
+        var pair = "" {
+            didSet { if pair != oldValue { roots = [] } } // moved to another pair: no longer learned there
+        }
+        /// For a learned rule: the pair's two folders; it applies only while the pair has them.
+        var roots: [String] = []
 
         func sameRule(as other: FolderRule) -> Bool {
             pattern == other.pattern && rule == other.rule && pair == other.pair
@@ -138,7 +142,7 @@ struct ConfigDraft {
         excludeNames = Self.lines(raw["exclude_names"])
         folderRules = (raw["folder_rules"] as? [[String: Any]] ?? []).map {
             FolderRule(pattern: $0["pattern"] as? String ?? "", rule: $0["rule"] as? String ?? "protect",
-                       pair: $0["pair"] as? String ?? "")
+                       pair: $0["pair"] as? String ?? "", roots: $0["roots"] as? [String] ?? [])
         }
         authorPriority = Self.lines(raw["author_priority"])
     }
@@ -163,6 +167,7 @@ struct ConfigDraft {
         result["folder_rules"] = folderRules.map { rule -> [String: Any] in
             var entry: [String: Any] = ["pattern": rule.pattern, "rule": rule.rule]
             if !rule.pair.isEmpty { entry["pair"] = rule.pair }
+            if !rule.roots.isEmpty { entry["roots"] = rule.roots }
             return entry
         }
         result["author_priority"] = Self.list(authorPriority)
@@ -173,7 +178,8 @@ struct ConfigDraft {
     /// that rule is added; everything else in the draft, unsaved removals too, stays as it is.
     mutating func adopt(_ approved: RuleSuggestion) {
         if approved.kind == "folder_rule" {
-            let rule = FolderRule(pattern: approved.pattern, rule: approved.rule, pair: approved.pair)
+            let rule = FolderRule(pattern: approved.pattern, rule: approved.rule, pair: approved.pair,
+                                  roots: approved.roots ?? [])
             if !folderRules.contains(where: { $0.sameRule(as: rule) }) { folderRules.append(rule) }
         } else if let index = pairs.firstIndex(where: { $0.name == approved.pair }) {
             let current = ConfigDraft.list(pairs[index].exclude)
@@ -181,6 +187,20 @@ struct ConfigDraft {
                 pairs[index].exclude = (current + [approved.pattern]).joined(separator: "\n")
             }
         }
+    }
+
+    /// Before saving: settings changed elsewhere since this draft was loaded (the interval in the
+    /// Sync menu) are kept unless they were edited here too.
+    mutating func takeOverUnedited(from current: [String: Any]) {
+        let loaded = raw["sync_interval_minutes"] as? Int ?? 60
+        if syncIntervalMinutes == loaded, let now = current["sync_interval_minutes"] as? Int {
+            syncIntervalMinutes = now
+        }
+    }
+
+    /// After a save the saved values are the ones loaded.
+    mutating func markSaved() {
+        raw = payload
     }
 
     static func lines(_ value: Any?) -> String {

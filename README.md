@@ -52,7 +52,7 @@ deletions, and stops to ask whenever something could lose data.
   number in Settings › Conflicts), never the other side and never merged both, it suggests a
   folder rule for that pair only ("Keep the version from this Mac in Projects/App"). The
   decisions belong to the pair's two folders: after you point a pair at other folders, it starts
-  learning again. Folders that tools write
+  learning again, and a rule added from a suggestion no longer applies there. Folders that tools write
   to (logs, caches, `node_modules`, `DerivedData`) get a suggestion to stop syncing them in that
   pair (added to the pair's filter) once they cause conflicts. A notification announces each new suggestion once; it shows how many open
   conflicts it would close. Nothing changes until you click *Add Rule* in the Conflicts window,
@@ -63,7 +63,8 @@ deletions, and stops to ask whenever something could lose data.
   conflict. A file changed on the other side right after the copy still is a conflict.
 - **Optional AI help, only when you ask**: explains what each side changed and which version
   it would keep, and proposes merges for text files. It never resolves a conflict by itself; a
-  merge is only applied after you review and approve it, and both old versions are kept.
+  merge is only applied after you review and approve it, and both old versions are kept. If a
+  file changes after the AI read it, its answer or merge is not applied; ask again.
   Use the plan you already pay for, or a key:
   - **ChatGPT plan** (Go, Plus, Pro) via OpenAI's "Sign in with ChatGPT" for open-source apps
   - **Claude plan** (Pro, Max) via your own signed-in Claude Code, run with all tools off;

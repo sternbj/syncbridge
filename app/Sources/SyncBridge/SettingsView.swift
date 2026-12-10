@@ -264,9 +264,11 @@ struct SettingsView: View {
         model.isWorking = true
         defer { model.isWorking = false }
         do {
+            draft.takeOverUnedited(from: try await model.engine.loadConfig())
             errors = try await model.engine.saveConfig(draft.payload)
             saved = errors.isEmpty
             if saved {
+                draft.markSaved()
                 await model.refreshStatus()
                 model.scheduleSyncs()
             }
