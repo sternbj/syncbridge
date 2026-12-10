@@ -58,7 +58,7 @@ struct SettingsView: View {
         ("exclusions", "Exclusions", "eye.slash"),
         ("ai", "AI", "sparkles"),
         ("general", "Schedule & General", "gearshape"),
-        ("feedback", "Help & Feedback", "bubble.left.and.bubble.right"),
+        ("feedback", "Help & Feedback", "questionmark.bubble"),
     ]
 
     @ViewBuilder private func page(_ tag: String) -> some View {
