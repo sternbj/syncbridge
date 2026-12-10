@@ -919,6 +919,45 @@ class SyncSafetyTests(unittest.TestCase):
         checksums, _, _ = sync.scan_directory(self.local)
         self.assertEqual(set(checksums), set(included))
 
+    def appears_just_before_copy(self, target: Path):
+        """Patch copy_file so a new file lands at target right after the 'is it empty?' check."""
+
+        real_copy = sync.copy_file
+
+        def copy_after_new_file(*args, **kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"saved meanwhile")
+            return real_copy(*args, **kwargs)
+
+        return mock.patch.object(sync, "copy_file", side_effect=copy_after_new_file)
+
+    def test_restore_never_overwrites_a_file_that_appeared_meanwhile(self):
+        self.write_both("file.docx", b"content")
+        sync.save_state({"Test": self.baseline()})
+        (self.local / "file.docx").unlink()
+        pending, _ = sync.plan_pending_deletions()
+        sync.save_pending_deletion_snapshot(pending)
+
+        with self.appears_just_before_copy(self.local / "file.docx"):
+            restored, failed = sync.restore_pending_deletions(pending)
+
+        self.assertEqual(restored, [])
+        self.assertEqual([item.file for item in failed], ["file.docx"])
+        self.assertEqual((self.local / "file.docx").read_bytes(), b"saved meanwhile")
+
+    def test_reconcile_never_overwrites_a_file_that_appeared_meanwhile(self):
+        (self.local / "local-only.docx").write_bytes(b"local")
+        sync.save_state({"Test": self.baseline()})
+        sync.save_conflicts([{
+            "pair": "Test", "file": "local-only.docx", "reason": "old drift",
+            "local_hash": sync.md5_file(self.local / "local-only.docx"), "onedrive_hash": None,
+        }])
+
+        with self.appears_just_before_copy(self.cloud / "local-only.docx"):
+            sync.reconcile_missing_conflicts()
+
+        self.assertEqual((self.cloud / "local-only.docx").read_bytes(), b"saved meanwhile")
+
     def test_reconcile_missing_only_copies_and_never_overwrites(self):
         self.write_both("parallel-change.docx", b"old")
         self.write_both("pending-delete.docx", b"old")
