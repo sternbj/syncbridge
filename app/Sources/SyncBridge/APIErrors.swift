@@ -4,8 +4,8 @@ import Foundation
 /// explanations when they fail: what happened, the likely cause and what to do next.
 enum APICall {
     /// Sends the request and returns the JSON body of a successful answer; otherwise throws an
-    /// explained error. `feature` names what was used when it isn't the provider itself (e.g. "Jev").
-    static func send(_ request: URLRequest, provider: AIProvider, feature: String? = nil) async throws -> [String: Any]? {
+    /// explained error.
+    static func send(_ request: URLRequest, provider: AIProvider) async throws -> [String: Any]? {
         let data: Data
         let response: URLResponse
         do {
@@ -16,25 +16,19 @@ enum APICall {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard status == 200 else {
-            var keyWorks: Bool?
-            if status == 401 || status == 403, provider == .openrouter, feature != nil,
-               let key = request.value(forHTTPHeaderField: "Authorization")?.replacingOccurrences(of: "Bearer ", with: "") {
-                keyWorks = await openRouterKeyWorks(key)
-            }
             let secrets = [request.value(forHTTPHeaderField: "Authorization")?.replacingOccurrences(of: "Bearer ", with: ""),
                            request.value(forHTTPHeaderField: "x-api-key")].compactMap { $0 }
-            throw AIError.failed(explain(status: status, data: data, provider: provider, feature: feature,
-                                         model: model(of: request), keyWorks: keyWorks, secrets: secrets))
+            throw AIError.failed(explain(status: status, data: data, provider: provider,
+                                         model: model(of: request), secrets: secrets))
         }
         return json
     }
 
     // MARK: Explanations
 
-    static func explain(status: Int, data: Data, provider: AIProvider, feature: String? = nil,
-                        model: String? = nil, keyWorks: Bool? = nil, secrets: [String] = []) -> String {
+    static func explain(status: Int, data: Data, provider: AIProvider,
+                        model: String? = nil, secrets: [String] = []) -> String {
         let name = provider.name
-        let what = feature ?? name
         let keys = provider.keyURL.isEmpty ? "" : " (\(display(provider.keyURL)))"
         let modelName = model.map { "“\($0)”" } ?? "the model"
         var text: String
@@ -42,9 +36,6 @@ enum APICall {
         case 400:
             text = "\(name) rejected the request (error 400). Usually the model name \(modelName) is misspelled "
                 + "or the model can't handle this request. Check the model name in Settings › AI."
-        case 401 where keyWorks == true, 403 where keyWorks == true:
-            text = "Your \(name) key is valid, but \(what) refused it (error \(status)). Your account may not have "
-                + "access to \(what) yet, or the key has a restriction. Check your account at \(display(provider.keyURL))."
         case 401:
             text = "\(name) didn't accept the API key (error 401). The key is wrong, incomplete, deleted or disabled."
             if provider == .openrouter {
@@ -145,16 +136,6 @@ enum APICall {
 
     private static func display(_ url: String) -> String {
         url.replacingOccurrences(of: "https://", with: "")
-    }
-
-    /// Whether OpenRouter accepts the key at all, to tell a bad key from a refused feature.
-    private static func openRouterKeyWorks(_ key: String) async -> Bool? {
-        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/key")!)
-        request.timeoutInterval = 10
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let status = (response as? HTTPURLResponse)?.statusCode else { return nil }
-        return status == 200 ? true : status == 401 ? false : nil
     }
 }
 

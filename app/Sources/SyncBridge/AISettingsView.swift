@@ -19,7 +19,6 @@ struct AISettingsView: View {
     @AppStorage(LocalModel.addressKey) private var localAddress = LocalModel.defaultAddress
     @State private var localModels: [String] = []
     @State private var localStatus: String?
-    @AppStorage(Jev.enabledKey) private var jevOn = false
     @State private var catalog: [CatalogModel] = []
     @State private var upgrade: ModelUpgrade?
     @State private var checkingModels = false
@@ -33,9 +32,9 @@ struct AISettingsView: View {
                     ForEach(AIProvider.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 Text("""
-                AI help suggests which version to keep, explains what each side changed and can propose \
-                a merge for text files. Nothing is changed until you approve it, unless you later turn on \
-                automatic decisions below.
+                Optional, and only when you ask in the Conflicts window: the AI explains what each side \
+                changed and can propose a merge for text files. It never resolves a conflict by itself. \
+                SyncBridge reduces conflicts with rules instead, suggested from your own decisions.
                 """)
                 .font(.caption).foregroundStyle(.secondary)
             }
@@ -82,10 +81,6 @@ struct AISettingsView: View {
                     }
                     if let testResult { TestOutcomeView(outcome: testResult) }
                 }
-            }
-            JevSettingsSection(provider: provider)
-            if provider != .off || jevOn {
-                AIInstructionsView(provider: provider)
             }
         }
         .formStyle(.grouped)
@@ -395,87 +390,6 @@ struct AISettingsView: View {
             testResult = .ok("Connected. The model answered: \(answer.prefix(80))")
         } catch {
             testResult = .failure(error.localizedDescription)
-        }
-    }
-}
-
-/// Jev decides which version to keep, quickly, on the OpenRouter key; the provider above
-/// keeps doing everything that writes text (reasons on request, merges, instructions).
-struct JevSettingsSection: View {
-    let provider: AIProvider
-    @AppStorage(Jev.enabledKey) private var jevOn = false
-    @AppStorage(Jev.modelKey) private var model = ""
-    @State private var key = ""
-    @State private var hasKey = KeychainStore.key(for: .openrouter) != nil
-    @State private var result: TestOutcome?
-    @State private var testing = false
-
-    var body: some View {
-        Section {
-            Toggle("Let Jev decide which version to keep", isOn: $jevOn)
-                .onChange(of: jevOn) { _ in AITrust.shared.autoDecide = false }
-            if jevOn {
-                TextField("Model", text: $model, prompt: Text(Jev.latestModel + " (always the newest version)"))
-                SecureField(hasKey ? "OpenRouter API key (saved — enter a new one to replace it)" : "OpenRouter API key",
-                            text: $key)
-                    .onSubmit { saveKey() }
-                HStack {
-                    Link("Get an OpenRouter key", destination: URL(string: AIProvider.openrouter.keyURL)!)
-                    Spacer()
-                    if testing { ProgressView().controlSize(.small) }
-                    Button("Test Jev") { Task { await test() } }.disabled(testing)
-                    Button("Save Key") { saveKey() }.disabled(key.isEmpty)
-                }
-                if let result { TestOutcomeView(outcome: result) }
-            }
-        } header: {
-            Text("Fast decisions with Jev")
-        } footer: {
-            Text(note).font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private var note: String {
-        let writer = provider == .off
-            ? "Choose an AI provider above for written explanations, merges and suggested instructions; Jev writes no text."
-            : "\(provider.name) above still explains decisions on request (\"Why?\"), proposes merges and suggests instructions."
-        return """
-        Jev by TypeSafe picks a version in about a second for a fraction of a cent per file, says \
-        how sure it is and names short reasons from a fixed list; below \(Int(Jev.minimumProbability * 100))% it leaves the file to you. \(writer) \
-        It uses your OpenRouter key (the same as for the OpenRouter provider), stored in the macOS \
-        Keychain. The text of both versions goes to OpenRouter and TypeSafe in the US. Switching Jev \
-        on or off starts the agreement count for automatic decisions again.
-        """
-    }
-
-    /// False when the typed key can't work; the reason is shown below the buttons.
-    @discardableResult
-    private func saveKey() -> Bool {
-        guard !key.isEmpty else { return true }
-        if let problem = KeychainStore.setCheckedKey(key, for: .openrouter) {
-            result = .failure(problem)
-            return false
-        }
-        key = ""
-        hasKey = KeychainStore.key(for: .openrouter) != nil
-        result = nil
-        return true
-    }
-
-    private func test() async {
-        guard saveKey() else { return }
-        testing = true
-        defer { testing = false }
-        let start = Date()
-        do {
-            let decision = try await Jev.decide(
-                state: "=== LAPTOP VERSION ===\nMeeting at 10.\n=== ONEDRIVE VERSION ===\nMeeting at 10. Bring the report.",
-                instructions: ""
-            )
-            let seconds = Date().timeIntervalSince(start).formatted(.number.precision(.fractionLength(1)))
-            result = .ok("Connected in \(seconds) s. Test answer: \(decision.reason)")
-        } catch {
-            result = .failure(error.localizedDescription)
         }
     }
 }

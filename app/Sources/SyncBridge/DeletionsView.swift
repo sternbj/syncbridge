@@ -35,7 +35,7 @@ struct DeletionsView: View {
             }
             Divider()
             HStack {
-                Text("Restore copies the remaining file back. Delete removes it (local files go to the sync trash, OneDrive files to the OneDrive recycle bin).")
+                Text("Restore copies the remaining file back. Delete removes it (local files go to the sync trash; cloud files usually also go to the provider's recycle bin).")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if model.isWorking { ProgressView().controlSize(.small) }

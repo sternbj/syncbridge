@@ -79,6 +79,8 @@ struct ConfigDraft {
     var pairs: [Pair] = []
     var conflictRule = "ask"
     var autoDeleteLimit = 50
+    /// Same-side decisions in one folder before a folder rule is suggested (engine default 10).
+    var ruleSuggestionMinDecisions = 10
     var trashRetentionDays = 30
     var syncIntervalMinutes = 60
     var deletionHandling = "versioning"
@@ -99,6 +101,16 @@ struct ConfigDraft {
         let id = UUID()
         var pattern: String
         var rule: String
+        /// Empty: the rule applies in every pair.
+        var pair = "" {
+            didSet { if pair != oldValue { roots = [] } } // moved to another pair: no longer learned there
+        }
+        /// For a learned rule: the pair's two folders; it applies only while the pair has them.
+        var roots: [String] = []
+
+        func sameRule(as other: FolderRule) -> Bool {
+            pattern == other.pattern && rule == other.rule && pair == other.pair && roots == other.roots
+        }
 
         static let choices: [(rule: String, label: String)] = [
             ("protect", "Never delete (restore deleted files)"),
@@ -116,6 +128,7 @@ struct ConfigDraft {
         pairs = (raw["pairs"] as? [[String: Any]] ?? []).map(Pair.init(raw:))
         conflictRule = raw["conflict_rule"] as? String ?? "ask"
         autoDeleteLimit = raw["auto_delete_limit"] as? Int ?? 50
+        ruleSuggestionMinDecisions = raw["rule_suggestion_min_decisions"] as? Int ?? 10
         trashRetentionDays = raw["trash_retention_days"] as? Int ?? 30
         syncIntervalMinutes = raw["sync_interval_minutes"] as? Int ?? 60
         deletionHandling = raw["deletion_handling"] as? String ?? "versioning"
@@ -128,7 +141,8 @@ struct ConfigDraft {
         excludePatterns = Self.lines(raw["exclude_path_patterns"])
         excludeNames = Self.lines(raw["exclude_names"])
         folderRules = (raw["folder_rules"] as? [[String: Any]] ?? []).map {
-            FolderRule(pattern: $0["pattern"] as? String ?? "", rule: $0["rule"] as? String ?? "protect")
+            FolderRule(pattern: $0["pattern"] as? String ?? "", rule: $0["rule"] as? String ?? "protect",
+                       pair: $0["pair"] as? String ?? "", roots: $0["roots"] as? [String] ?? [])
         }
         authorPriority = Self.lines(raw["author_priority"])
     }
@@ -138,20 +152,116 @@ struct ConfigDraft {
         result["pairs"] = pairs.map(\.payload)
         result["conflict_rule"] = conflictRule
         result["auto_delete_limit"] = autoDeleteLimit
+        result["rule_suggestion_min_decisions"] = ruleSuggestionMinDecisions
         result["trash_retention_days"] = trashRetentionDays
         result["sync_interval_minutes"] = syncIntervalMinutes
         result["deletion_handling"] = deletionHandling
         result["versioning_style"] = versioningStyle
-        result["trash_dir"] = versioningFolder.isEmpty ? nil : versioningFolder
+        result["trash_dir"] = versioningFolder.isEmpty ? NSNull() : versioningFolder
         result["versioning_max_count"] = versioningMaxCount
         result["versioning_min_count"] = versioningMinCount
-        result["run_after_sync"] = runAfterSync.isEmpty ? nil : runAfterSync
+        result["run_after_sync"] = runAfterSync.isEmpty ? NSNull() : runAfterSync
         result["exclude_dirs"] = Self.list(excludeDirs)
         result["exclude_path_patterns"] = Self.list(excludePatterns)
         result["exclude_names"] = Self.list(excludeNames)
-        result["folder_rules"] = folderRules.map { ["pattern": $0.pattern, "rule": $0.rule] }
+        result["folder_rules"] = folderRules.map { rule -> [String: Any] in
+            var entry: [String: Any] = ["pattern": rule.pattern, "rule": rule.rule]
+            if !rule.pair.isEmpty { entry["pair"] = rule.pair }
+            if !rule.roots.isEmpty { entry["roots"] = rule.roots }
+            return entry
+        }
         result["author_priority"] = Self.list(authorPriority)
         return result
+    }
+
+    /// Takes over a rule approved in the Conflicts window, so saving Settings keeps it. Only
+    /// that rule is added; everything else in the draft, unsaved removals too, stays as it is.
+    /// Also mirrors the addition in `raw` (the draft's base snapshot of disk) so a later interval
+    /// change still sees `raw` and disk matching and allows saving.
+    mutating func adopt(_ approved: RuleSuggestion) {
+        if approved.kind == "folder_rule" {
+            let rule = FolderRule(pattern: approved.pattern, rule: approved.rule, pair: approved.pair,
+                                  roots: approved.roots ?? [])
+            if !folderRules.contains(where: { $0.sameRule(as: rule) }) { folderRules.append(rule) }
+            var rawRules = raw["folder_rules"] as? [[String: Any]] ?? []
+            var rawEntry: [String: Any] = ["pattern": approved.pattern, "rule": approved.rule]
+            if !approved.pair.isEmpty { rawEntry["pair"] = approved.pair }
+            if let roots = approved.roots, !roots.isEmpty { rawEntry["roots"] = roots }
+            if !rawRules.contains(where: { NSDictionary(dictionary: $0).isEqual(to: rawEntry) }) {
+                rawRules.append(rawEntry)
+            }
+            raw["folder_rules"] = rawRules
+        } else {
+            if let index = pairs.firstIndex(where: { $0.name == approved.pair }) {
+                let current = ConfigDraft.list(pairs[index].exclude)
+                if !current.contains(approved.pattern) {
+                    pairs[index].exclude = (current + [approved.pattern]).joined(separator: "\n")
+                }
+            }
+            if var rawPairs = raw["pairs"] as? [[String: Any]],
+               let rawIndex = rawPairs.firstIndex(where: {
+                   ($0["name"] as? String)?.trimmingCharacters(in: .whitespaces) == approved.pair
+               })
+            {
+                var pairEntry = rawPairs[rawIndex]
+                var filter = pairEntry["filter"] as? [String: Any] ?? [:]
+                var exclude = filter["exclude"] as? [String] ?? []
+                if !exclude.contains(approved.pattern) { exclude.append(approved.pattern) }
+                filter["exclude"] = exclude
+                pairEntry["filter"] = filter
+                rawPairs[rawIndex] = pairEntry
+                raw["pairs"] = rawPairs
+            }
+        }
+    }
+
+    /// Before saving: settings changed elsewhere since this draft was loaded (the interval in the
+    /// Sync menu) are kept unless they were edited here too. When the only differences between disk
+    /// and the draft's base are changes the draft already took over (adopted rules and interval),
+    /// `_config_version` advances and this returns true; otherwise it returns false so the caller
+    /// can refuse the save and reload the latest settings.
+    @discardableResult
+    mutating func takeOverUnedited(from current: [String: Any]) -> Bool {
+        let loaded = raw["sync_interval_minutes"] as? Int ?? 60
+        if syncIntervalMinutes == loaded, let now = current["sync_interval_minutes"] as? Int {
+            syncIntervalMinutes = now
+            raw["sync_interval_minutes"] = now
+        }
+        guard Self.sameIgnoringIntervalAndVersion(raw, current) else { return false }
+        updateConfigVersion(from: current)
+        return true
+    }
+
+    /// Updates the loaded config version after an in-app change (like adopting a rule or saving).
+    mutating func updateConfigVersion(from current: [String: Any]) {
+        if let version = current["_config_version"] {
+            raw["_config_version"] = version
+        }
+    }
+
+    private static func sameIgnoringIntervalAndVersion(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
+        var a = lhs
+        var b = rhs
+        for key in ["sync_interval_minutes", "_config_version"] {
+            a.removeValue(forKey: key)
+            b.removeValue(forKey: key)
+        }
+        return NSDictionary(dictionary: a).isEqual(to: b)
+    }
+
+    /// The settings on disk become the base to compare against; edits made here stay in the draft.
+    /// Used when settings changed elsewhere, so a second Save deliberately puts these edits over them.
+    mutating func keepEditsOnNewerBase(_ current: [String: Any]) {
+        raw = current
+    }
+
+    /// After a save the saved values (or the freshly reloaded disk config) become the new base.
+    mutating func markSaved(from current: [String: Any]? = nil) {
+        if let current {
+            keepEditsOnNewerBase(current)
+        } else {
+            raw = payload.filter { !($0.value is NSNull) }
+        }
     }
 
     static func lines(_ value: Any?) -> String {

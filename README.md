@@ -24,36 +24,67 @@ deletions, and stops to ask whenever something could lose data.
   Alternatively move to the macOS Trash or delete permanently.
 - **Fail-safe copies**: files are copied to a temporary name first, so an interrupted copy
   never damages the target.
-- **Conflict rules** (two way): ask, keep the newer version, always keep local, or always
-  keep the cloud version. The overwritten version is versioned first.
+- **Conflict rules** (two way): ask, resolve the safe cases only, keep the newer version,
+  always keep local, or always keep the cloud version. The overwritten version is versioned
+  first (with "delete permanently" it is not kept). "Safe cases" need no judgement: one
+  version is shown to be damaged (an empty picture, video or Office file, an Office or zip
+  file that does not open or fails its checksums, a PDF or PNG without its end; a
+  password-protected Office file is not damaged), one picture or video is an interrupted
+  copy of the other (not MP3: a shortened song can look the same), or the newer
+  version has the same content or only adds to the older one. Same content means: an Office
+  file saved again where only its save details (author, revision, dates, statistics) differ;
+  title, subject and custom properties count; a text document (`.txt`, `.md`, `.html`, `.xml`,
+  `.yml` and similar; not code, scripts or CSV) with other line endings or BOM (trailing
+  spaces, blank lines and the way accents are stored count); JSON with the same data in another
+  layout. Only adding means: plain text (`.txt`, `.md`, `.log`) with lines inserted
+  and none changed or removed. Everything else stays open, also name conflicts, deletions,
+  same-second saves and dates in the future (a wrong clock), which never count as newer.
+  A damaged version loses whatever its date, and author priority never keeps one.
+  A text file that stops in the middle of a line the other version continues is shown as
+  "looks cut off", but stays yours to decide.
 - **Conflict window** with modification dates, sizes, a short diff for text files and
   bulk actions ("Keep newer for all").
 - **Suggestions without AI**: SyncBridge reads the text, last author and revision of
   Word, Excel and PowerPoint files and of text files. If one version contains everything
   in the other plus more, it is suggested with high confidence; if both sides have their
   own changes, it tells you a merge is needed.
-- **Optional AI help**: suggests which version to keep, explains what each side changed and
-  proposes merges for text files. A merge is only applied after you review and approve it; both
-  old versions are kept.
-  - **Your instructions**: tell the AI how to judge content ("ignore formatting-only changes",
-    "never drop a requirement") and try them on the open conflicts without changing anything.
-  - **Learns from corrections**: when you choose differently, SyncBridge asks why and suggests a
-    new instruction for you to approve.
-  - **Automatic decisions only after earning them**: you can turn them on only when the AI agreed
-    with every one of at least 20 of your decisions in the last 30 days, and only after confirming
-    the agreement rates. One different choice or changed instructions switch them off. Deletions,
-    name conflicts and merges always wait for you.
+- **Suggested rules**: SyncBridge remembers how you resolve conflicts. When you kept the same
+  side in at least 10 conflicts of one folder of a pair in the last 90 days (you can change the
+  number in Settings › Conflicts), never the other side and never merged both, it suggests a
+  folder rule for that pair only ("Keep the version from this Mac in Projects/App"). The
+  decisions belong to the pair's two folders: after you point a pair at other folders, it starts
+  learning again, and a rule added from a suggestion no longer applies there. Folders that tools write
+  to (logs, caches, `node_modules`, `DerivedData`) get a suggestion to stop syncing them in that
+  pair (added to the pair's filter) once they cause conflicts. A notification announces each new suggestion once; it shows how many open
+  conflicts it would close. Nothing changes until you click *Add Rule* in the Conflicts window,
+  which then syncs that pair only;
+  *Don't Suggest* means it never comes back. Deletions and name conflicts never count as evidence.
+- **No conflicts from files saved during a sync**: when a file is saved again while a sync
+  is still running, the next sync simply copies the newer save instead of reporting a
+  conflict. A file changed on the other side right after the copy still is a conflict.
+- **Pointing a pair at other folders is safe**: the next sync starts like a first sync (also
+  when a local folder or mounted drive was replaced by another one at the same path), so files
+  missing there never look deleted, and pending deletions or preview choices from the old
+  folders are refused. If a folder or drive is swapped while a sync is running, that pair is
+  skipped and its previous baseline is kept. Cloud folders under `~/Library/CloudStorage` (and
+  network or non-APFS volumes without persistent inodes) are identified by path and volume
+  without an inode, so recreating a cloud folder at the same path is not detected automatically
+  (the deletion limit still protects against large batches). Nothing is deleted, copied or
+  restored through a symbolic link.
+- **Files changed during a sync are left alone**: a copy rechecks the target right before
+  replacing it (after versioning the old copy); a file whose content changed meanwhile (e.g.
+  while a conflict dialog is open) is looked at again on the next sync. Metadata-only changes
+  (such as cloud hydration) do not block a copy while the content is unchanged.
+- **Optional AI help, only when you ask**: explains what each side changed and which version
+  it would keep, and proposes merges for text files. It never resolves a conflict by itself; a
+  merge is only applied after you review and approve it, and both old versions are kept. If a
+  file changes after the AI read it, its answer or merge is not applied; ask again.
   Use the plan you already pay for, or a key:
   - **ChatGPT plan** (Go, Plus, Pro) via OpenAI's "Sign in with ChatGPT" for open-source apps
   - **Claude plan** (Pro, Max) via your own signed-in Claude Code, run with all tools off;
     several accounts in `~/.claude*` folders can be picked
   - **Local model** (Ollama, LM Studio, llama.cpp) on this Mac or your network
   - Apple's on-device model, or an Anthropic, OpenAI or OpenRouter API key
-
-  Optionally, **Jev** by TypeSafe (through an OpenRouter key) decides next to the provider: it
-  picks a version in about a second with a probability and gives its reasons as answers to fixed
-  questions; below 80% it leaves the file to you. The provider still explains on request
-  ("Why?") and proposes merges.
 
   **Current models without updating the app**: once a week SyncBridge loads the model lists of
   OpenRouter, Anthropic and OpenAI and offers text models from the last 12 months, only the
@@ -62,14 +93,12 @@ deletions, and stops to ask whenever something could lose data.
   switched only when you click Switch. Key and connection errors say what went wrong and what
   to do (wrong or deleted key, credits used up, no access to the model, service down, offline).
 
-  "Ask AI for All" asks about a few files at once, keeps the answers until a file or your
-  instructions change, and sends a notification when a long run is done.
-
   Sign-ins and keys are stored in the Keychain. The subscription approach follows the
   open-source PDF reader [Folio](https://github.com/Forward-Future/folio).
 - **Name conflicts** (names that differ only by capitalisation or by how a letter like
   "ä" is encoded) are settled with Keep Local / Keep OneDrive: the kept side's content
-  and spelling go to both sides.
+  and spelling go to both sides. Two colliding names on the same side (e.g. on a case-sensitive
+  volume) are reported as a conflict when the other side does not already hold both names.
 - **Safe deletions**: up to *N* new deletions per run are applied automatically; larger
   batches wait in *Pending Deletions*, where you can restore or delete by folder.
   Cloud deletions additionally land in the provider's recycle bin.
@@ -116,9 +145,10 @@ in the app; the file format is:
 | Key | Meaning |
 |---|---|
 | `pairs` | List of folder pairs, see below |
-| `conflict_rule` | `ask`, `newer`, `local` or `onedrive` |
-| `folder_rules` | Fixed rules per folder, checked first: `[{"pattern": "Clients/**", "rule": "protect"}]`. Rules: `protect` (never delete; a deleted file is copied back), `keep_local`, `keep_onedrive`, `keep_newer`, `keep_older` (decide conflicts). The first match counts |
+| `conflict_rule` | `ask`, `safe` (decide only where no content can be lost), `newer`, `local` or `onedrive` |
+| `folder_rules` | Fixed rules per folder, checked first: `[{"pattern": "Clients/**", "rule": "protect"}]`, optionally with `"pair": "Name"` to apply it in one pair only. Rules: `protect` (never delete; a deleted file is copied back), `keep_local`, `keep_onedrive`, `keep_newer`, `keep_older` (decide conflicts). The first match counts |
 | `author_priority` | Names, highest rank first. When both versions of a Word, Excel or PowerPoint file were last saved by listed people, the higher-ranked one's version is kept |
+| `rule_suggestion_min_decisions` | Same-side decisions in one folder before a folder rule is suggested (default 10) |
 | `auto_delete_limit` | New deletions applied automatically per run (0 = always review) |
 | `deletion_handling` | `versioning` (default), `trash` (macOS Trash) or `permanent` |
 | `versioning_style` | `timestamp_folder` (default), `timestamp_file` or `replace` |

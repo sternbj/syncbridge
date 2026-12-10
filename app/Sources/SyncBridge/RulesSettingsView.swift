@@ -17,6 +17,13 @@ struct RulesSettingsView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                    Picker("", selection: $rule.pair) {
+                        Text("All pairs").tag("")
+                        ForEach(pairNames(keeping: rule.pair), id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .help("Where the rule applies")
                     Button {
                         draft.folderRules.removeAll { $0.id == rule.id }
                     } label: { Image(systemName: "minus.circle") }
@@ -34,7 +41,7 @@ struct RulesSettingsView: View {
         } footer: {
             Text("""
             Paths are relative to the pair folders, e.g. Clients/** for everything in Clients. \
-            The first matching rule counts. "Never delete" copies a deleted file back from the other \
+            The first matching rule counts; a rule for one pair applies only there. "Never delete" copies a deleted file back from the other \
             side, even in large batches. Conflict rules never delete a file and keep the overwritten \
             version as set under Deletions & Versions.
             """)
@@ -56,6 +63,12 @@ struct RulesSettingsView: View {
             """)
             .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    /// The pair names to choose from; a rule's own pair stays listed even if it was renamed.
+    private func pairNames(keeping current: String) -> [String] {
+        let names = draft.pairs.map(\.name).filter { !$0.isEmpty }
+        return current.isEmpty || names.contains(current) ? names : names + [current]
     }
 
     /// Picks a folder inside one of the pairs and adds "relative/path/**".

@@ -40,12 +40,22 @@ struct SettingsView: View {
                 Button("Revert") { Task { await load() } }
                 Button("Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!loaded)
+                    .disabled(!loaded || model.isWorking) // never while a suggested rule is being added
             }
             .padding(10)
         }
         .frame(minWidth: 760, minHeight: 480)
         .task { await load() }
+        .onChange(of: model.approvedRule) { approved in
+            if let approved, loaded {
+                draft.adopt(approved.suggestion)
+                Task {
+                    if let current = try? await model.engine.loadConfig() {
+                        draft.takeOverUnedited(from: current)
+                    }
+                }
+            }
+        }
         .modifier(StarPromptModifier())
     }
 
@@ -83,9 +93,24 @@ struct SettingsView: View {
                 }
             }
             RulesSettingsView(draft: $draft)
+            Section {
+                Stepper(value: $draft.ruleSuggestionMinDecisions, in: 1...1000) {
+                    Text("Suggest a folder rule after \(draft.ruleSuggestionMinDecisions) decisions")
+                }
+            } header: {
+                Text("Suggested rules")
+            } footer: {
+                Text("""
+                When you kept the same side this many times in one folder in the last 90 days, and never \
+                the other side, SyncBridge suggests a rule for that folder and tells you with a \
+                notification. It is only added when you approve it in the Conflicts window.
+                """)
+                .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Everything else") {
                 Picker("When a file changed on both sides", selection: $draft.conflictRule) {
                     Text("Ask me").tag("ask")
+                    Text("Resolve the safe cases, ask me about the rest").tag("safe")
                     Text("Keep the newer version").tag("newer")
                     Text("Always keep the local version").tag("local")
                     Text("Always keep the cloud version").tag("onedrive")
@@ -93,9 +118,13 @@ struct SettingsView: View {
                 .pickerStyle(.radioGroup)
                 Text("""
                 Applies to two-way sync when no rule above decides. The version that is overwritten \
-                is kept as set under Deletions & Versions, so nothing is lost. If one side was deleted \
-                and the other edited, "newer" keeps the edited file; a rule never deletes a file. Name \
-                conflicts and edits made within the same second always wait for you. Mirror and update \
+                is kept as set under Deletions & Versions (not with "Delete permanently"). If one side was deleted \
+                and the other edited, "newer" keeps the edited file; a rule never deletes a file. \
+                "Safe cases" are: one version is empty or damaged, a picture or video is an interrupted \
+                copy, the newer one has the same content (an Office file only saved again, a text file \
+                with other line endings), or a plain text file only got new lines. Name conflicts and edits \
+                made within the same second always wait for you, and a date in the future (a wrong clock) \
+                never counts as newer. Mirror and update \
                 pairs have no conflicts: their direction decides.
                 """)
                 .font(.caption).foregroundStyle(.secondary)
@@ -238,15 +267,50 @@ struct SettingsView: View {
     }
 
     private func save() async {
+        // Adding a suggested rule waits while this runs (its button is off while working).
+        model.isWorking = true
+        defer { model.isWorking = false }
         do {
+            let current = try await model.engine.loadConfig()
+            guard draft.takeOverUnedited(from: current) else {
+                keepEdits(over: current)
+                return
+            }
             errors = try await model.engine.saveConfig(draft.payload)
             saved = errors.isEmpty
             if saved {
+                draft.markSaved(from: try? await model.engine.loadConfig())
                 await model.refreshStatus()
                 model.scheduleSyncs()
+            } else if errors.contains(where: { $0.contains("Settings changed") }),
+                      let latest = try? await model.engine.loadConfig() {
+                keepEdits(over: latest)
             }
         } catch {
             errors = [error.localizedDescription]
         }
+    }
+
+    /// Settings changed elsewhere since they were loaded: keep the edits made here and let the
+    /// next Save put them over the other change (Revert loads the latest settings instead).
+    private func keepEdits(over latest: [String: Any]) {
+        draft.keepEditsOnNewerBase(latest)
+        saved = false
+        errors = ["Settings were changed elsewhere. Your edits are kept: Save again to save them "
+                  + "over that change, or Revert to load the latest settings."]
+    }
+}
+
+/// Opens the Conflicts window; shows how many conflicts are open.
+struct OpenConflictsButton: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let count = model.status?.conflicts ?? 0
+        Button { model.show("conflicts") } label: {
+            Label(count > 0 ? "Open Conflicts (\(count))…" : "Open Conflicts…",
+                  systemImage: count > 0 ? "exclamationmark.triangle" : "arrow.triangle.branch")
+        }
+        .help("Shows every file that changed on both sides, where you decide which version to keep.")
     }
 }
